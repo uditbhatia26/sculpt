@@ -115,5 +115,40 @@ class TestResendEndpoint(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
 
 
+STORE = "https://chromewebstore.google.com/detail/fhfaolgdobpangclgiimahkpacijljnb"
+
+
+class TestExtensionLink(unittest.TestCase):
+    """New accounts are pointed to Sculpt for Chrome: in the verification email and on the
+    page that confirms the address."""
+
+    def test_verification_email_links_the_store(self):
+        with patch.dict(os.environ, {**RESEND_ENV, "EXTENSION_URL": ""}), \
+             patch.object(mail.httpx, "post", return_value=response(200, {"id": "e1"})) as post:
+            mail.send_verification_email("user@example.com", "Jane", "tok123")
+        body = post.call_args.kwargs["json"]
+        self.assertIn(f'href="{STORE}"', body["html"])
+        self.assertIn("Add Sculpt to Chrome", body["html"])
+        self.assertIn(STORE, body["text"])
+
+    def test_store_url_can_be_overridden(self):
+        with patch.dict(os.environ, {"EXTENSION_URL": "https://example.com/test-listing"}):
+            self.assertEqual(mail.branding.extension_url(), "https://example.com/test-listing")
+
+    def test_verified_page_offers_the_extension(self):
+        user = MagicMock(email_verified=False, email_verification_sent_at=None)
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = user
+        app.dependency_overrides[get_db] = lambda: db
+        try:
+            with patch.dict(os.environ, {"EXTENSION_URL": ""}):
+                res = TestClient(app).get("/auth/verify-email", params={"token": "tok"})
+        finally:
+            app.dependency_overrides.clear()
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(user.email_verified)
+        self.assertIn(f'href="{STORE}" target="_blank"', res.text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1199,7 +1199,9 @@ def verify_email(token: str = "", db: Session = Depends(get_db)):
                 heading="You're all set",
                 text="Your email is confirmed and your Sculpt account is fully active. Head back to Sculpt "
                      "to upload your resume and start tailoring it.",
-                note="Using the Chrome extension? It picks up your account as soon as you're signed in on the website.")
+                note="Sculpt for Chrome is where you tailor your resume on the job post itself. It picks up "
+                     "your account as soon as you're signed in on the website.",
+                secondary=("Add Sculpt to Chrome", branding.extension_url()))
 
 
 @app.post('/auth/resend-verification')

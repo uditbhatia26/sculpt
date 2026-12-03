@@ -129,6 +129,8 @@ def send_verification_email(to_email: str, full_name: str | None, token: str) ->
         button_url=f"{base_url}/auth/verify-email?token={token}",
         note="This link expires in 24 hours. If you didn't create a Sculpt account, you can ignore this email.",
         footer_reason="You're receiving this because this address was used to sign up for Sculpt.",
+        extra_link=("You tailor your resume on the job post itself, with Sculpt for Chrome. It signs in with this account.",
+                    "Add Sculpt to Chrome", branding.extension_url()),
     )
     return _send(
         to_email, "Verify your email for Sculpt",

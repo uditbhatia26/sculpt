@@ -35,6 +35,14 @@ def logo_url() -> str:
     return f"{site_url()}/sculpt-mark.png"
 
 
+EXTENSION_STORE_URL = "https://chromewebstore.google.com/detail/fhfaolgdobpangclgiimahkpacijljnb"
+
+
+def extension_url() -> str:
+    """Where to add Sculpt for Chrome: the Chrome Web Store listing."""
+    return os.getenv("EXTENSION_URL", "").strip() or EXTENSION_STORE_URL
+
+
 def esc(text) -> str:
     return html.escape(str(text or ""), quote=True)
 
@@ -42,9 +50,16 @@ def esc(text) -> str:
 # ============================== emails ==============================
 
 def email_html(*, preheader: str, kicker: str, heading: str, paragraphs: list,
-               button_label: str, button_url: str, note: str, footer_reason: str) -> str:
-    """One branded email. Every argument is plain text and is escaped here."""
+               button_label: str, button_url: str, note: str, footer_reason: str,
+               extra_link: Optional[tuple] = None) -> str:
+    """One branded email. Every argument is plain text and is escaped here. `extra_link` is an
+    optional (text, label, url): a line of text ending in a second link, under the button."""
     site = site_url()
+    extra = ""
+    if extra_link:
+        text, label, link = extra_link
+        extra = (f'<p style="margin:0 0 22px;font-family:{FONT};font-size:14px;line-height:1.6;color:{INK_2};">{esc(text)} '
+                 f'<a href="{esc(link)}" style="color:{ACCENT};font-weight:700;text-decoration:underline;">{esc(label)} &rarr;</a></p>')
     paras = "".join(
         f'<p style="margin:0 0 16px;font-family:{FONT};font-size:15px;line-height:1.65;color:{INK_2};">{esc(p)}</p>'
         for p in paragraphs
@@ -84,6 +99,7 @@ def email_html(*, preheader: str, kicker: str, heading: str, paragraphs: list,
             <a href="{url}" style="display:inline-block;padding:14px 26px;font-family:{FONT};font-size:15px;font-weight:700;color:#FFFFFF;text-decoration:none;border-radius:12px;">{esc(button_label)} &rarr;</a>
           </td>
         </tr></table>
+        {extra}
         <p style="margin:0 0 22px;font-family:{FONT};font-size:13px;line-height:1.6;color:{MUTED};">{esc(note)}</p>
         <div style="height:1px;background:{RULE};line-height:1px;font-size:1px;">&nbsp;</div>
         <p style="margin:18px 0 6px;font-family:{FONT};font-size:12px;line-height:1.6;color:{MUTED};">Button not working? Paste this link into your browser:</p>
@@ -103,11 +119,12 @@ def email_html(*, preheader: str, kicker: str, heading: str, paragraphs: list,
 
 
 def email_text(*, heading: str, paragraphs: list, button_label: str, button_url: str,
-               note: str, footer_reason: str) -> str:
+               note: str, footer_reason: str, extra_link: Optional[tuple] = None) -> str:
     """The plain-text twin of email_html, for clients that don't show HTML (and for spam filters)."""
     body = "\n\n".join(paragraphs)
+    extra = f"{extra_link[0]} {extra_link[1]}:\n{extra_link[2]}\n\n" if extra_link else ""
     return (
-        f"{heading}\n\n{body}\n\n{button_label}:\n{button_url}\n\n{note}\n\n"
+        f"{heading}\n\n{body}\n\n{button_label}:\n{button_url}\n\n{extra}{note}\n\n"
         f"-- \nSculpt, AI resume tailoring\n{site_url()}\n{footer_reason}\n"
     )
 
@@ -151,6 +168,8 @@ p{{margin:0 0 14px;font-size:15px;line-height:1.65}}
 .btn{{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin-top:8px;padding:13px 18px;border:0;border-radius:12px;
   background:{ACCENT};color:#fff;font:700 15px/1 {FONT};text-decoration:none;cursor:pointer;transition:background .2s}}
 .btn:hover{{background:#0757C7}}
+.btn--ghost{{background:#fff;border:1px solid {RULE_HARD};color:{INK}}}
+.btn--ghost:hover{{background:{ACCENT_SOFT};border-color:{ACCENT}}}
 .btn[disabled]{{opacity:.6;cursor:progress}}
 label{{display:block;margin:14px 0 6px;font-size:13px;font-weight:700;color:{INK}}}
 input{{width:100%;padding:12px 14px;border:1px solid {RULE_HARD};border-radius:12px;background:#fff;color:{INK};font:500 15px/1.2 {FONT}}}
@@ -193,13 +212,17 @@ def page_html(*, title: str, body: str, script: str = "", nonce: Optional[str] =
 
 
 def message_page(*, icon: str, kicker: str, heading: str, text: str, note: str = "",
-                 button_label: str = "Open Sculpt", warn: bool = False) -> str:
-    """A page that tells the reader one thing and offers a way back to Sculpt."""
+                 button_label: str = "Open Sculpt", warn: bool = False,
+                 secondary: Optional[tuple] = None) -> str:
+    """A page that tells the reader one thing and offers a way back to Sculpt. `secondary` is an
+    optional (label, url) for a second button, opened in a new tab."""
     badge = "badge badge--warn" if warn else "badge"
     note_html = f'<p class="muted">{esc(note)}</p>' if note else ""
+    second = (f'<a class="btn btn--ghost" href="{esc(secondary[1])}" target="_blank" rel="noopener noreferrer">'
+              f'{esc(secondary[0])} &rarr;</a>') if secondary else ""
     body = (
         f'<div class="{badge}">{icon}</div>'
         f'<p class="kicker">{esc(kicker)}</p><h1>{esc(heading)}</h1><p>{esc(text)}</p>{note_html}'
-        f'<a class="btn" href="{esc(site_url())}">{esc(button_label)} &rarr;</a>'
+        f'<a class="btn" href="{esc(site_url())}">{esc(button_label)} &rarr;</a>{second}'
     )
     return page_html(title=heading, body=body)
