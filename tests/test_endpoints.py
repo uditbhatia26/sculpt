@@ -19,6 +19,7 @@ if BACKEND_DIR not in sys.path:
 from fastapi.testclient import TestClient
 
 import main
+from config import coordination
 from main import app, get_current_user, get_db
 from schema.schema import parsedJobDescription
 
@@ -149,6 +150,7 @@ class TestOptimize(Base):
         }
         with patch.object(main, "resolve_request_llm", return_value=object()), \
              patch.object(main, "get_or_parse_jd", AsyncMock(return_value=(jd, "id"))), \
+             patch.object(main, "load_baseline", return_value=60.0), \
              patch.object(main, "optimize_resume_agentic", AsyncMock(return_value=workflow_result)), \
              patch.object(main, "reserve_generation_slot", return_value=(main.get_week_start(), 1)), \
              patch.object(main, "get_weekly_usage", return_value=1), \
@@ -193,6 +195,7 @@ class TestFailedGenerationsAreNotCounted(Base):
             body["ai_config"] = {"provider": "openai", "api_key": "sk-testtesttest"}
         with patch.object(main, "resolve_request_llm", return_value=object()), \
              patch.object(main, "get_or_parse_jd", AsyncMock(return_value=(jd, "id"))), \
+             patch.object(main, "load_baseline", return_value=60.0), \
              patch.object(main, "optimize_resume_agentic", workflow), \
              patch.object(main, "reserve_generation_slot", reserve), \
              patch.object(main, "release_generation_slot", release), \
@@ -262,22 +265,190 @@ class TestFailedGenerationsAreNotCounted(Base):
 
 
 class TestOneGenerationAtATime(Base):
+    """One generation per account, held as a lease every worker sees (in memory in tests)."""
+
+    def setUp(self):
+        super().setUp()
+        coordination.reset_leases()
+
     def test_second_request_while_one_runs_is_409(self):
-        main._generations_in_flight.add(str(self.user.id))
+        token = coordination.acquire_lease("generation", str(self.user.id), 60)
         try:
             with patch.object(main, "reserve_generation_slot") as reserve:
-                res = self.client.post("/optimize-resume", json={"job_desc": JD, "original_ats_score": 60})
+                res = self.client.post("/optimize-resume", json={"job_desc": JD})
             self.assertEqual(res.status_code, 409)
             reserve.assert_not_called()
         finally:
-            main._generations_in_flight.discard(str(self.user.id))
+            coordination.release_lease("generation", str(self.user.id), token)
 
     def test_guard_is_released_after_a_failure(self):
         with patch.object(main, "resolve_request_llm", return_value=object()), \
              patch.object(main, "reserve_generation_slot",
                           side_effect=main.HTTPException(status_code=429, detail="full")):
-            self.client.post("/optimize-resume", json={"job_desc": JD, "original_ats_score": 60})
-        self.assertNotIn(str(self.user.id), main._generations_in_flight)
+            self.client.post("/optimize-resume", json={"job_desc": JD})
+        self.assertFalse(coordination.lease_is_held("generation", str(self.user.id)))
+
+    def test_lease_is_released_after_success(self):
+        res, _, _ = TestFailedGenerationsAreNotCounted._optimize(self, AsyncMock(return_value=TestFailedGenerationsAreNotCounted.GOOD))
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertFalse(coordination.lease_is_held("generation", str(self.user.id)))
+
+
+class TestServerSideBaseline(Base):
+    """The "before" score is the server's own, never the one the client sends."""
+
+    def _optimize(self, baseline, body_score=99):
+        jd = parsedJobDescription(job_title="Eng", skills=["Python"], job_description="d")
+        ats = AsyncMock(return_value=MagicMock(overall_score=55.0))
+        workflow = AsyncMock(return_value=TestFailedGenerationsAreNotCounted.GOOD)
+        save = MagicMock()
+        with patch.object(main, "resolve_request_llm", return_value=object()), \
+             patch.object(main, "get_or_parse_jd", AsyncMock(return_value=(jd, "id"))), \
+             patch.object(main, "load_baseline", return_value=baseline) as load, \
+             patch.object(main, "save_baseline", save), \
+             patch.object(main, "ats_detailed", ats), \
+             patch.object(main, "optimize_resume_agentic", workflow), \
+             patch.object(main, "reserve_generation_slot", return_value=(main.get_week_start(), 1)), \
+             patch.object(main, "get_daily_usage", return_value=1), \
+             patch.object(main, "get_monthly_usage", return_value=1):
+            res = self.client.post("/optimize-resume", json={"job_desc": JD, "original_ats_score": body_score})
+        return res, load, save, ats, workflow
+
+    def test_client_score_is_ignored_in_favour_of_the_saved_analysis(self):
+        res, load, save, ats, workflow = self._optimize(baseline=62.0)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["original_score"], 62.0)
+        self.assertEqual(workflow.call_args.kwargs["original_ats_score"], 62.0)
+        _, user_id, jd_digest, resume_digest = load.call_args.args
+        self.assertEqual((user_id, jd_digest), (self.user.id, main.jd_hash(JD)))
+        self.assertEqual(resume_digest, main.resume_hash(self.user.resume_yaml))
+        ats.assert_not_called()
+        save.assert_not_called()
+
+    def test_without_a_saved_analysis_the_server_scores_it_and_saves_it(self):
+        res, _, save, ats, workflow = self._optimize(baseline=None)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["original_score"], 55.0)
+        ats.assert_awaited_once()
+        self.assertEqual(save.call_args.args[-1], 55.0)
+        self.assertEqual(workflow.call_args.kwargs["original_ats_score"], 55.0)
+
+    def test_the_record_keeps_the_resume_it_was_made_from(self):
+        res, *_ = self._optimize(baseline=62.0)
+        self.assertEqual(res.status_code, 200, res.text)
+        record = self.db.add.call_args.args[0]
+        self.assertEqual(record.original_yaml, self.user.resume_yaml)
+        self.assertEqual(record.original_ats_score, 62.0)
+
+    def test_analysis_saves_its_score_as_the_baseline(self):
+        from schema.schema import DetailedATS
+        jd = parsedJobDescription(job_title="Eng", skills=["Python"], job_description="d")
+        self.client = TestClient(app, raise_server_exceptions=False)
+        save = MagicMock()
+        with patch.object(main, "resolve_request_llm", return_value=object()), \
+             patch.object(main, "get_or_parse_jd", AsyncMock(return_value=(jd, "id"))), \
+             patch.object(main, "ats_detailed", AsyncMock(return_value=MagicMock(spec=DetailedATS, overall_score=71.0))), \
+             patch.object(main, "reserve_analysis_slot", return_value=(main.get_week_start(), 1)), \
+             patch.object(main, "save_baseline", save):
+            self.client.post("/calculate-ats-detailed", json={"job_desc": JD})
+        _, user_id, jd_digest, resume_digest, score = save.call_args.args
+        self.assertEqual((user_id, jd_digest, score), (self.user.id, main.jd_hash(JD), 71.0))
+        self.assertEqual(resume_digest, main.resume_hash(self.user.resume_yaml))
+
+    def test_stale_baseline_is_not_reused(self):
+        from datetime import datetime, timedelta, timezone
+        db = MagicMock()
+        old = datetime.now(timezone.utc) - main.BASELINE_MAX_AGE - timedelta(minutes=1)
+        db.query.return_value.filter.return_value.first.return_value = (70.0, old)
+        self.assertIsNone(main.load_baseline(db, uuid.uuid4(), "j", "r"))
+        db.query.return_value.filter.return_value.first.return_value = (70.0, datetime.now(timezone.utc))
+        self.assertEqual(main.load_baseline(db, uuid.uuid4(), "j", "r"), 70.0)
+
+    def test_baseline_save_failure_never_raises(self):
+        db = MagicMock()
+        db.execute.side_effect = Exception("db down")
+        main.save_baseline(db, uuid.uuid4(), "j", "r", 50.0)
+        db.rollback.assert_called_once()
+
+
+class TestUnverifiedFiguresAreFlagged(Base):
+    def test_figures_left_by_the_workflow_lead_the_change_list(self):
+        result = {**TestFailedGenerationsAreNotCounted.GOOD, "unverified_figures": ["40%", "10K+"]}
+        res, _, _ = TestFailedGenerationsAreNotCounted._optimize(self, AsyncMock(return_value=result))
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertEqual(body["unverified_figures"], ["40%", "10K+"])
+        self.assertEqual(body["resume_changes"][0]["severity"], "critical")
+        self.assertEqual(body["resume_changes"][0]["items"], ["40%", "10K+"])
+
+    def test_clean_result_flags_nothing(self):
+        res, _, _ = TestFailedGenerationsAreNotCounted._optimize(self, AsyncMock(return_value=TestFailedGenerationsAreNotCounted.GOOD))
+        self.assertEqual(res.json()["unverified_figures"], [])
+
+
+class TestUsageCountsUseUtcDays(unittest.TestCase):
+    def test_day_and_month_boundaries_are_utc_midnight(self):
+        from datetime import datetime, timezone
+        start = main.utc_day_start()
+        self.assertEqual(start.tzinfo, timezone.utc)
+        self.assertEqual((start.hour, start.minute), (0, 0))
+        self.assertEqual(start.date(), datetime.now(timezone.utc).date())
+
+        db = MagicMock()
+        main.get_daily_usage(uuid.uuid4(), db)
+        main.get_monthly_usage(uuid.uuid4(), db)
+        bounds = [c.right.value for call in db.query.return_value.filter.call_args_list
+                  for c in call.args[1:]]
+        self.assertTrue(bounds)
+        for b in bounds:
+            self.assertEqual(b.tzinfo, timezone.utc)
+            self.assertEqual((b.hour, b.minute, b.second), (0, 0, 0))
+        self.assertTrue(any(b.day == 1 for b in bounds))  # the month starts on the 1st, UTC
+
+
+class TestPdfLimits(Base):
+    YAML = 'name: "Jane Doe"\nskills: [Python]\n'
+
+    def setUp(self):
+        super().setUp()
+        from config.rate_limit import reset_rate_limits
+        reset_rate_limits()
+
+    def test_downloads_are_limited_per_account(self):
+        with patch.object(main, "generate_pdf_from_resume", return_value=b"%PDF-1.4"):
+            codes = [self.client.post("/generate-pdf", json={"resume_yaml": self.YAML}).status_code for _ in range(31)]
+        self.assertEqual(codes[:30], [200] * 30)
+        self.assertEqual(codes[30], 429)
+        # Another account isn't affected
+        self.user = make_user()
+        with patch.object(main, "generate_pdf_from_resume", return_value=b"%PDF-1.4"):
+            self.assertEqual(self.client.post("/generate-pdf", json={"resume_yaml": self.YAML}).status_code, 200)
+
+    def test_busy_compiler_is_503_not_a_different_pdf(self):
+        with patch.object(main, "generate_pdf_from_resume", side_effect=main.CompilerBusy("busy")):
+            res = self.client.post("/generate-pdf", json={"resume_yaml": self.YAML})
+        self.assertEqual(res.status_code, 503)
+        self.assertIn("Retry-After", res.headers)
+
+    def test_busy_compiler_never_falls_back_to_reportlab(self):
+        from config import latex_generator as lg
+        with patch.object(lg, "compile_latex_to_pdf", side_effect=lg.CompilerBusy("busy")), \
+             patch("config.pdf_generator.generate_pdf_from_yaml_string") as fallback:
+            with self.assertRaises(lg.CompilerBusy):
+                lg.generate_pdf_from_resume(self.YAML)
+        fallback.assert_not_called()
+
+    def test_compiles_wait_for_a_free_slot(self):
+        import threading
+        from config import latex_generator as lg
+        sem = threading.BoundedSemaphore(1)
+        sem.acquire()  # the only slot is taken
+        with patch.object(lg, "_compile_slots", sem), patch.object(lg, "COMPILE_QUEUE_SECONDS", 0.05), \
+             patch.object(lg, "find_tectonic_binary", return_value="tectonic"), \
+             patch.object(lg, "_compile") as compile_:
+            with self.assertRaises(lg.CompilerBusy):
+                lg.compile_latex_to_pdf("tex")
+        compile_.assert_not_called()
 
 
 class TestReserveGenerationSlot(unittest.TestCase):
@@ -369,6 +540,7 @@ class TestSavedExplanations(Base):
         r.id = uuid.uuid4()
         r.change_explanation = saved
         r.optimized_yaml = "name: Jane\n"
+        r.original_yaml = "name: Jane (as uploaded then)\n"
         r.job_description = "Saved JD text"
         return r
 
@@ -395,6 +567,27 @@ class TestSavedExplanations(Base):
         self.assertEqual(explain.await_args.kwargs["job_description"], "Saved JD text")  # the record's JD wins
         self.assertEqual(record.change_explanation["summary_rationale"], "Led with React.")
         self.db.commit.assert_called()
+
+    def test_explained_against_the_resume_it_was_made_from(self):
+        from schema.schema import ChangeExplanationResponse
+        self.user.resume_yaml = "name: Jane (uploaded since)\n"
+        record = self._record()
+        record.optimized_yaml = "name: Jane (saved version)\n"
+        explain = AsyncMock(return_value=ChangeExplanationResponse(**self.SAVED))
+        res = self._post(record, explain, {"optimized_yaml": "name: something the client sent\n",
+                                           "original_yaml": "name: client copy\n"})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(explain.await_args.kwargs["original_yaml"], "name: Jane (as uploaded then)\n")
+        self.assertEqual(explain.await_args.kwargs["optimized_yaml"], "name: Jane (saved version)\n")
+
+    def test_older_record_without_a_saved_original_uses_the_current_resume(self):
+        from schema.schema import ChangeExplanationResponse
+        record = self._record()
+        record.original_yaml = None
+        explain = AsyncMock(return_value=ChangeExplanationResponse(**self.SAVED))
+        res = self._post(record, explain)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(explain.await_args.kwargs["original_yaml"], self.user.resume_yaml)
 
     def test_unsaved_resume_is_still_explained(self):
         from schema.schema import ChangeExplanationResponse
@@ -496,7 +689,9 @@ class TestAdminCleanupToken(Base):
 class TestLlmErrorMapping(unittest.TestCase):
     def test_mapping(self):
         f = main.llm_error_to_http
-        self.assertEqual(f(Exception("invalid_api_key"), "x").status_code, 401)
+        # Never 401: the clients read 401 as "Sculpt session expired" and sign the user out
+        self.assertEqual(f(Exception("invalid_api_key"), "x").status_code, 400)
+        self.assertEqual(f(Exception("Error code: 401 - Incorrect API key provided"), "x").status_code, 400)
         self.assertEqual(f(Exception("model has been decommissioned"), "x").status_code, 400)
         self.assertEqual(f(Exception("insufficient_quota"), "x").status_code, 429)
         self.assertEqual(f(Exception("weird"), "fallback").detail, "fallback")
@@ -521,7 +716,7 @@ class TestDownloadFilenames(Base):
         self.assertEqual(res.headers.get("access-control-expose-headers"), "Content-Disposition")
 
     def test_tex_named_after_resume(self):
-        with patch.object(main, "render_latex_template", return_value="\documentclass{article}"):
+        with patch.object(main, "render_latex_template", return_value=r"\documentclass{article}"):
             res = self.client.post("/generate-pdf", json={"resume_yaml": self.YAML, "return_tex": True})
         self.assertIn('filename="Jane_Doe_resume.tex"', res.headers["content-disposition"])
 

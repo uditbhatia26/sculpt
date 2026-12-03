@@ -25,6 +25,7 @@ from PyPDF2 import PdfReader
 from langgraph.graph import StateGraph, START, END
 
 from config.prompts import TEMPLATE_GUIDANCE
+from config.figure_check import unverified_figures
 from config.latex_generator import render_latex_template, compile_latex_to_pdf
 from models.chains import build_optimization_chain
 from config.resume_functions import ats_detailed
@@ -63,6 +64,8 @@ class ResumeOptimizationState(TypedDict, total=False):
     page_budget_passed: bool
     ats_score_passed: bool
     guardrails_passed: bool
+    figures_passed: bool
+    unverified_figures: List[str]          # figures in the draft found in no source material
     critique_notes: List[str]
     iteration_count: int
     max_retries: int
@@ -109,13 +112,17 @@ def _page_ok(candidate: Dict[str, Any], target_pages: int) -> bool:
 
 
 def _best_candidate(state: ResumeOptimizationState) -> Optional[Dict[str, Any]]:
-    """Highest-scoring candidate so far, preferring ones inside the page budget."""
+    """The candidate to keep: first one with no invented figures, then one inside the page
+    budget, then the highest score. A truthful resume beats a higher-scoring one."""
     history = state.get("score_history", [])
     if not history:
         return None
     target_pages = _target_pages(state)
-    fitting = [c for c in history if _page_ok(c, target_pages)]
-    return max(fitting or history, key=lambda c: c.get("score", 0.0))
+    return max(history, key=lambda c: (
+        not c.get("unverified_figures"),
+        _page_ok(c, target_pages),
+        c.get("score", 0.0),
+    ))
 
 
 def _flatten_text(yaml_str: str) -> str:
@@ -236,7 +243,8 @@ async def node_draft(state: ResumeOptimizationState) -> Dict[str, Any]:
 
 def node_factual_guardrails(state: ResumeOptimizationState) -> Dict[str, Any]:
     """Node 3: Deterministic factual protection (0 LLM tokens).
-    Overwrites education verbatim from original and protects contact information.
+    Overwrites education verbatim from original, protects contact information, and checks
+    that every figure in the draft's claims comes from the original resume or profile pool.
     """
     orig_yaml_str = state.get("original_resume_yaml", "")
     curr_yaml_str = state.get("current_resume_yaml", "")
@@ -271,9 +279,24 @@ def node_factual_guardrails(state: ResumeOptimizationState) -> Dict[str, Any]:
         logger.warning(f"[node_factual_guardrails] Guardrail processing warning: {e}")
         cleaned_yaml = curr_yaml_str
 
+    # Numbers the candidate never gave: send the draft back with the list to remove
+    invented = unverified_figures(cleaned_yaml, orig_yaml_str, [state.get("addons") or ""])
+    critique_notes = list(state.get("critique_notes", []))
+    if invented:
+        logger.info(f"[node_factual_guardrails] Draft has figures not in the source: {invented[:10]}")
+        critique_notes.append(
+            "These figures appear in neither the original resume nor the addons, so they are "
+            f"invented: {', '.join(invented[:15])}. Remove every one of them. Use only numbers "
+            "the original resume or the addons state; where they give none, describe the work "
+            "and its outcome in words."
+        )
+
     return {
         "current_resume_yaml": cleaned_yaml,
         "guardrails_passed": True,
+        "figures_passed": not invented,
+        "unverified_figures": invented,
+        "critique_notes": critique_notes,
     }
 
 
@@ -361,6 +384,7 @@ async def node_ats_evaluator(state: ResumeOptimizationState) -> Dict[str, Any]:
         "latex": state.get("rendered_latex"),
         "page_count": state.get("actual_page_count"),
         "details": details,
+        "unverified_figures": list(state.get("unverified_figures") or []),
     })
 
     return {
@@ -378,13 +402,14 @@ def node_finalize(state: ResumeOptimizationState) -> Dict[str, Any]:
     selected_template = state.get("selected_template", "jakes_resume")
 
     # If all criteria passed on current run
-    if state.get("page_budget_passed", True) and state.get("ats_score_passed", True):
+    if _passes_all(state):
         final_yaml = state.get("current_resume_yaml", state.get("original_resume_yaml", ""))
         final_latex = state.get("rendered_latex")
         final_score = state.get("current_ats_score", state.get("original_ats_score", 0.0))
         is_satisfactory = True
         actual_page_count = state.get("actual_page_count")
         final_details = state.get("current_ats_details")
+        final_figures: List[str] = []
     else:
         # Best-effort candidate selector from score_history
         is_satisfactory = False
@@ -395,12 +420,14 @@ def node_finalize(state: ResumeOptimizationState) -> Dict[str, Any]:
             final_score = best.get("score", state.get("current_ats_score", 0.0))
             actual_page_count = best.get("page_count")
             final_details = best.get("details")
+            final_figures = list(best.get("unverified_figures") or [])
         else:
             final_yaml = state.get("current_resume_yaml", state.get("original_resume_yaml", ""))
             final_latex = state.get("rendered_latex")
             final_score = state.get("current_ats_score", state.get("original_ats_score", 0.0))
             actual_page_count = state.get("actual_page_count")
             final_details = state.get("current_ats_details")
+            final_figures = list(state.get("unverified_figures") or [])
 
     # Render latex if not already available
     if not final_latex:
@@ -443,6 +470,10 @@ def node_finalize(state: ResumeOptimizationState) -> Dict[str, Any]:
         improvements_made.append(f"Page budget met ({actual_page_count} of {target_pages} pages max)")
     else:
         improvements_made.append(f"Page budget exceeded ({actual_page_count} pages; target {target_pages}) - best effort result")
+    if final_figures:
+        improvements_made.append(
+            f"Check these figures before using this resume; they aren't in your original resume or profile: {', '.join(final_figures[:10])}"
+        )
 
     return {
         "final_yaml": final_yaml,
@@ -452,18 +483,24 @@ def node_finalize(state: ResumeOptimizationState) -> Dict[str, Any]:
         "keywords_added": keywords_added,
         "improvements_made": improvements_made,
         "is_satisfactory": is_satisfactory,
+        "unverified_figures": final_figures,
     }
 
 
 # ── Router & StateGraph Construction ─────────────────────────────────────────
 
+def _passes_all(state: ResumeOptimizationState) -> bool:
+    return (state.get("page_budget_passed", True) and state.get("ats_score_passed", True)
+            and state.get("figures_passed", True))
+
+
 def should_continue(state: ResumeOptimizationState) -> str:
     """Conditional Edge Router:
-    - If page budget AND ATS benchmark pass -> finalize
+    - If page budget, ATS benchmark AND figure check pass -> finalize
     - If failures exist and retries remain -> loop back to draft
     - Retries exhausted -> fallback to finalize
     """
-    if state.get("page_budget_passed", True) and state.get("ats_score_passed", True):
+    if _passes_all(state):
         return "finalize"
 
     if state.get("iteration_count", 0) < state.get("max_retries", 2):

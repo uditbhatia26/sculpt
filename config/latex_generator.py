@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import logging
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
@@ -103,6 +104,28 @@ class LaTeXCompilationError(Exception):
         self.stderr = stderr
 
 
+class CompilerBusy(LaTeXCompilationError):
+    """Every compile slot stayed taken for COMPILE_QUEUE_SECONDS. The caller should answer
+    "try again shortly" (503), not fall back to a different-looking PDF."""
+
+
+# ── Compile slots ─────────────────────────────────────────────────────────────
+# Tectonic is CPU-heavy (seconds per resume). At most TECTONIC_MAX_CONCURRENCY compiles run at
+# once in this process; the rest wait up to COMPILE_QUEUE_SECONDS for a slot, so a burst of
+# downloads queues instead of starving every other request of CPU.
+
+def _int_env(name: str, default: int, low: int) -> int:
+    try:
+        return max(low, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+MAX_CONCURRENT_COMPILES = _int_env("TECTONIC_MAX_CONCURRENCY", 2, 1)
+COMPILE_QUEUE_SECONDS = _int_env("TECTONIC_QUEUE_SECONDS", 30, 1)
+_compile_slots = threading.BoundedSemaphore(MAX_CONCURRENT_COMPILES)
+
+
 # ── Core Functions ───────────────────────────────────────────────────────────
 
 def render_latex_template(
@@ -166,6 +189,17 @@ def compile_latex_to_pdf(tex_source: str, timeout_seconds: int = 45) -> bytes:
     """
     tectonic_bin = find_tectonic_binary()
 
+    if not _compile_slots.acquire(timeout=COMPILE_QUEUE_SECONDS):
+        logger.warning(f"Tectonic busy: no compile slot free within {COMPILE_QUEUE_SECONDS}s")
+        raise CompilerBusy("The PDF compiler is busy. Please try again in a moment.")
+    try:
+        return _compile(tectonic_bin, tex_source, timeout_seconds)
+    finally:
+        _compile_slots.release()
+
+
+def _compile(tectonic_bin: str, tex_source: str, timeout_seconds: int) -> bytes:
+    """One Tectonic run in a temporary directory (the caller holds a compile slot)."""
     with tempfile.TemporaryDirectory(prefix="sculpt_tectonic_") as tmpdir:
         input_tex = Path(tmpdir) / "resume.tex"
         output_pdf = Path(tmpdir) / "resume.pdf"
@@ -226,6 +260,8 @@ def generate_pdf_from_resume(
     try:
         tex_source = render_latex_template(resume_input, template_name=template)
         return compile_latex_to_pdf(tex_source)
+    except CompilerBusy:
+        raise
     except Exception as e:
         logger.warning(
             f"LaTeX / Tectonic generation failed ({e}). Falling back to ReportLab generator..."

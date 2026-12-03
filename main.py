@@ -24,15 +24,17 @@ from config.auth import (
     authenticate_user,
     get_current_user
 )
-from models.database_models import User, OptimizedResume, GenerationUsage, ParsedJDCache
+from models.database_models import User, OptimizedResume, GenerationUsage, ParsedJDCache, ATSBaseline
 from config.latex_generator import (
     render_latex_template,
     generate_pdf_from_resume,
+    CompilerBusy,
 )
 from config.latex_sanitizer import project_key, split_project_heading
 from config.email import send_verification_email, send_password_reset_email
 from config import branding
-from config.rate_limit import rate_limit
+from config.rate_limit import rate_limit, user_rate_limit, check as rate_limit_check, client_ip
+from config.coordination import acquire_lease, release_lease
 from config.ai_allowance import ai_allowance
 from io import BytesIO
 from config.resume_functions import ats_detailed, optimize_resume_agentic, parse_jd, explain_resume_changes
@@ -345,25 +347,27 @@ def release_analysis_slot(user_id, week_start: date, db: Session) -> None:
         logger.error(f"[QUOTA] Could not release an analysis slot for {user_id}: {e}")
 
 
-# Users with a generation running in this worker. A second click while one is running gets a
-# 409 instead of starting (and paying for) a duplicate. Quota correctness doesn't depend on
-# this: reserve_generation_slot() is atomic in the database across workers.
-_generations_in_flight: set = set()
+# One generation per account at a time, across every worker (a lease in the database, see
+# config/coordination.py). A second click while one runs gets a 409 instead of starting (and
+# paying for) a duplicate. The lease outlives the slowest generation (three drafts, three
+# scorings, three compiles) and expires on its own if a worker dies holding it.
+# Quota correctness doesn't depend on this: reserve_generation_slot() is atomic by itself.
+GENERATION_LEASE_SECONDS = 900
 
 
 @asynccontextmanager
 async def single_generation(user_id):
     key = str(user_id)
-    if key in _generations_in_flight:
+    token = await run_in_threadpool(acquire_lease, "generation", key, GENERATION_LEASE_SECONDS)
+    if token is None:
         raise HTTPException(
             status_code=409,
             detail="A resume is already being generated for this account. Wait for it to finish.",
         )
-    _generations_in_flight.add(key)
     try:
         yield
     finally:
-        _generations_in_flight.discard(key)
+        await asyncio.shield(run_in_threadpool(release_lease, "generation", key, token))
 
 
 def check_generation_limit(user: User, db: Session):
@@ -391,9 +395,16 @@ def _is_usable_generation(resume_yaml, score) -> bool:
     return isinstance(score, (int, float)) and not isinstance(score, bool)
 
 
+def utc_day_start(day: Optional[date] = None) -> datetime:
+    """Midnight UTC at the start of `day` (today if omitted), timezone-aware, so the database
+    compares it with created_at in UTC whatever the server's or session's own time zone."""
+    d = day or datetime.now(timezone.utc).date()
+    return datetime(d.year, d.month, d.day, tzinfo=timezone.utc)
+
+
 def get_daily_usage(user_id, db: Session) -> int:
-    """Count resume generations made today (UTC)."""
-    today_start = datetime.combine(date.today(), datetime.min.time())
+    """Count resume generations made today (UTC calendar day)."""
+    today_start = utc_day_start()
     today_end   = today_start + timedelta(days=1)
     return db.query(OptimizedResume).filter(
         OptimizedResume.user_id == user_id,
@@ -404,7 +415,7 @@ def get_daily_usage(user_id, db: Session) -> int:
 
 def get_monthly_usage(user_id, db: Session) -> int:
     """Count resume generations made this calendar month (UTC)."""
-    month_start = datetime.combine(date.today().replace(day=1), datetime.min.time())
+    month_start = utc_day_start(datetime.now(timezone.utc).date().replace(day=1))
     return db.query(OptimizedResume).filter(
         OptimizedResume.user_id == user_id,
         OptimizedResume.created_at >= month_start,
@@ -534,6 +545,52 @@ def jd_hash(raw_jd: str) -> str:
     return hashlib.sha256(raw_jd.strip().lower().encode("utf-8")).hexdigest()
 
 
+def resume_hash(resume_yaml: Optional[str]) -> str:
+    """SHA-256 of the resume YAML: which version of the resume a score belongs to."""
+    return hashlib.sha256((resume_yaml or "").encode("utf-8")).hexdigest()
+
+
+# An analysis older than this isn't reused as a generation's "before" score: the scoring
+# model or prompt may have changed since, and the "after" score is computed fresh.
+BASELINE_MAX_AGE = timedelta(days=7)
+
+
+def load_baseline(db: Session, user_id, jd_digest: str, resume_digest: str) -> Optional[float]:
+    """The server's own score for this resume against this job, saved by Analyze, or None.
+    Blocking: call via run_in_threadpool."""
+    row = db.query(ATSBaseline.score, ATSBaseline.created_at).filter(
+        ATSBaseline.user_id == user_id,
+        ATSBaseline.jd_hash == jd_digest,
+        ATSBaseline.resume_hash == resume_digest,
+    ).first()
+    if row is None:
+        return None
+    score, created_at = row
+    if created_at is not None:
+        created = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+        if created < datetime.now(timezone.utc) - BASELINE_MAX_AGE:
+            return None
+    return float(score)
+
+
+def save_baseline(db: Session, user_id, jd_digest: str, resume_digest: str, score: float) -> None:
+    """Remember a score the server computed (the latest analysis wins). Best-effort: a
+    failure is logged, and the next generation just scores the resume again."""
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    stmt = pg_insert(ATSBaseline).values(
+        user_id=user_id, jd_hash=jd_digest, resume_hash=resume_digest, score=float(score),
+    ).on_conflict_do_update(
+        index_elements=[ATSBaseline.user_id, ATSBaseline.jd_hash, ATSBaseline.resume_hash],
+        set_={"score": float(score), "created_at": func.now()},
+    )
+    try:
+        db.execute(stmt)
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"[BASELINE] Could not save the ATS baseline for {user_id}: {e}")
+
+
 def _parsed_from_cache_row(row: ParsedJDCache):
     from schema.schema import parsedJobDescription
     return parsedJobDescription(
@@ -580,6 +637,8 @@ def _jd_cache_store(db: Session, digest: str, parsed):
 # JD parses running right now, by hash. The extension pre-parses a JD when it is added and
 # then scores it straight away, so two requests often ask for the same parse at once; the
 # second waits for the first instead of paying for (and waiting on) a duplicate LLM call.
+# Per worker on purpose: it only saves a duplicate call, and when two workers parse the same
+# job at once, the unique jd_hash makes the second store return the first one's row.
 _jd_parses_in_flight: dict = {}
 
 
@@ -757,12 +816,16 @@ def resolve_request_llm(
 
 
 def llm_error_to_http(e: Exception, fallback: str) -> HTTPException:
-    """Map a provider exception to a safe, actionable HTTP error (never echoes raw provider text)."""
+    """Map a provider exception to a safe, actionable HTTP error (never echoes raw provider text).
+
+    Never 401: both clients treat 401 as "your Sculpt session expired" and sign the person out
+    (the extension also wipes its storage, saved key included). A key the AI provider rejects
+    is a problem with what the user entered, so it is a 400."""
     msg = str(e).lower()
     if "model_not_found" in msg or "does not exist" in msg or "decommissioned" in msg:
         return HTTPException(status_code=400, detail="The selected AI model isn't available for this provider or key. Check the model name in your AI Provider settings.")
     if any(k in msg for k in ("invalid_api_key", "incorrect api key", "401", "unauthorized", "authentication")):
-        return HTTPException(status_code=401, detail="The AI provider rejected the API key.")
+        return HTTPException(status_code=400, detail="The AI provider rejected the API key. Check the key in your AI provider settings.")
     if any(k in msg for k in ("rate limit", "429", "quota", "insufficient_quota", "billing")):
         return HTTPException(status_code=429, detail="The AI provider is rate-limiting or out of quota. Try again shortly.")
     return HTTPException(status_code=500, detail=fallback)
@@ -854,7 +917,8 @@ async def validate_api_key(
     except Exception as e:
         err_str = str(e).lower()
         if any(k in err_str for k in ("auth", "api key", "apikey", "401", "403", "invalid", "unauthorized")):
-            raise HTTPException(status_code=401, detail="Invalid API key. Please check your key and try again.")
+            # 400, not 401: a 401 would sign the user out of Sculpt (see llm_error_to_http)
+            raise HTTPException(status_code=400, detail="Invalid API key. Please check your key and try again.")
         if any(k in err_str for k in ("quota", "rate", "429", "limit")):
             raise HTTPException(status_code=429, detail="API key is valid but your quota is exhausted.")
         logger.warning(f"[VALIDATE KEY] provider error: {e}")
@@ -1358,8 +1422,8 @@ async def upload_resume(
     except Exception as e:
         err_str = str(e).lower()
         if any(k in err_str for k in ("auth", "api key", "apikey", "401", "403", "invalid", "unauthorized", "incorrect")):
-            raise HTTPException(
-                status_code=401,
+            raise HTTPException(  # 400, not 401: see llm_error_to_http
+                status_code=400,
                 detail="AI provider rejected the API key. Please check your key in the AI Provider section and try again."
             )
         if any(k in err_str for k in ("quota", "rate", "429", "limit", "billing")):
@@ -1479,12 +1543,16 @@ async def calculate_ats_detailed(
         else:
             parsed_jd, _ = await get_or_parse_jd(request.job_desc, db, llm=request_llm)
 
+        resume_yaml = current_user.resume_yaml
         try:
-            result = await ats_detailed(current_user.resume_yaml, parsed_jd, request_llm)
+            result = await ats_detailed(resume_yaml, parsed_jd, request_llm)
         except Exception as e:
             logger.error(f"ATS error for {current_user.id}: {e}")
             raise llm_error_to_http(e, "Unable to calculate ATS score. Please try again.")
         logger.info(f"ATS score for {current_user.email}: {result.overall_score}")
+        # The "before" score of a generation for this job comes from here, never from the client
+        await run_in_threadpool(save_baseline, db, current_user.id, jd_hash(request.job_desc),
+                                resume_hash(resume_yaml), result.overall_score)
         return result
     except BaseException:
         if slot:
@@ -1554,15 +1622,19 @@ async def _run_optimization(request, current_user: User, db: Session, request_ll
         parsed_jd, _ = await get_or_parse_jd(request.job_desc, db, llm=request_llm)
 
     try:
-        # ---- Original ATS score (skip if already computed by the Analyze step) ----
-        if request.original_ats_score is not None:
-            logger.info(f"Using pre-computed original ATS score: {request.original_ats_score} for {current_user.email}")
-            original_ats = None
-            original_score_value = request.original_ats_score
+        # ---- Original ATS score: the server's own, saved by Analyze for this resume and job.
+        # A score the client sends (original_ats_score) is ignored: it would let anyone set the
+        # "before" figure their history shows, and steer how many retries the workflow runs.
+        original_yaml = current_user.resume_yaml
+        jd_digest, resume_digest = jd_hash(request.job_desc), resume_hash(original_yaml)
+        original_score_value = await run_in_threadpool(load_baseline, db, current_user.id, jd_digest, resume_digest)
+        if original_score_value is not None:
+            logger.info(f"Using the saved ATS baseline {original_score_value} for {current_user.email}")
         else:
-            original_ats = await ats_detailed(current_user.resume_yaml, parsed_jd, request_llm)
-            original_score_value = original_ats.overall_score
+            original_ats = await ats_detailed(original_yaml, parsed_jd, request_llm)
+            original_score_value = float(original_ats.overall_score)
             logger.info(f"Original ATS for {current_user.email}: {original_score_value}")
+            await run_in_threadpool(save_baseline, db, current_user.id, jd_digest, resume_digest, original_score_value)
 
         target_template = getattr(request, "template", None) or getattr(current_user, "selected_template", None) or "jakes_resume"
 
@@ -1576,7 +1648,7 @@ async def _run_optimization(request, current_user: User, db: Session, request_ll
 
         # ---- Run Agentic Optimization & Validation Workflow ----
         workflow_result = await optimize_resume_agentic(
-            resume_content=current_user.resume_yaml,
+            resume_content=original_yaml,
             job_description=parsed_jd,
             llm=request_llm,
             original_ats_score=original_score_value,
@@ -1635,6 +1707,7 @@ async def _run_optimization(request, current_user: User, db: Session, request_ll
             score_improvement=optimized_score - original_score_value,
             match_level=match_level,
             optimized_yaml=optimized_yaml,
+            original_yaml=original_yaml,   # what "Explain changes" compares against later
             resume_latex=rendered_latex,
             selected_template=target_template,
             keywords_added=keywords_added,
@@ -1662,7 +1735,16 @@ async def _run_optimization(request, current_user: User, db: Session, request_ll
         logger.info(f"[OK] Optimization complete for {current_user.email}. Iterations: {iterations_used}, Page count: {actual_page_count}, Weekly usage: {new_count}/{weekly_limit}")
 
         # ---- Compute changelog diff ----
-        resume_changes = compute_resume_diff(current_user.resume_yaml, optimized_yaml)
+        resume_changes = compute_resume_diff(original_yaml, optimized_yaml)
+        # Figures the workflow couldn't trace to the resume or profile pool (it retries to
+        # remove them, and returns the cleanest draft; any left are flagged here, first)
+        unverified = [str(f) for f in (workflow_result.get("unverified_figures") or [])]
+        if unverified:
+            resume_changes.insert(0, {
+                "severity": "critical",
+                "label": "Check these figures: they aren't in your resume or profile",
+                "items": unverified,
+            })
 
         # ---- Usage stats for the meter (best-effort: the generation is already saved and counted) ----
         try:
@@ -1691,6 +1773,7 @@ async def _run_optimization(request, current_user: User, db: Session, request_ll
             "weekly_usage":               new_count,
             "weekly_limit":               weekly_limit,
             "resume_changes":             resume_changes,
+            "unverified_figures":         unverified,
             "daily_usage":                daily_usage,
             "monthly_usage":              monthly_usage,
         }
@@ -1704,7 +1787,7 @@ async def _run_optimization(request, current_user: User, db: Session, request_ll
 
 # ==================== EXPLAIN CHANGES ENDPOINT ====================
 
-_explain_rate_limit = rate_limit("explain", 30, 3600)
+EXPLAIN_RATE = (30, 3600)   # new explanations per IP per hour
 
 
 def find_explained_record(user_id, optimization_id, optimized_yaml, db: Session):
@@ -1756,16 +1839,22 @@ async def explain_changes_endpoint(
             logger.warning(f"Saved explanation for record {record.id} is unreadable, regenerating: {e}")
 
     # Only new explanations count toward the hourly limit; saved ones are free to reopen.
-    _explain_rate_limit(http_request)
+    # (A database round trip: off the event loop.)
+    await run_in_threadpool(rate_limit_check, "explain", client_ip(http_request), *EXPLAIN_RATE)
 
-    original_yaml = request.original_yaml or current_user.resume_yaml
+    # Compare against the resume this version was made from, not whatever the user has
+    # uploaded since. Records saved before that was stored fall back to the client's copy,
+    # then to the current resume.
+    original_yaml = ((record.original_yaml if record is not None else None)
+                     or request.original_yaml or current_user.resume_yaml)
     if not original_yaml:
         raise HTTPException(
             status_code=400,
             detail="Original resume is required. Please upload a resume first."
         )
 
-    optimized_yaml = request.optimized_yaml or (record.optimized_yaml if record is not None else None)
+    # A saved record is the authority on what was generated
+    optimized_yaml = (record.optimized_yaml if record is not None else None) or request.optimized_yaml
     if not optimized_yaml:
         raise HTTPException(
             status_code=400,
@@ -1830,7 +1919,18 @@ def get_my_optimizations(
         for r in records
     ]
 
-@app.get('/my-optimizations/{record_id}/pdf')
+# PDF and .tex downloads per account: each PDF runs Tectonic for a few seconds of CPU.
+# Generous for real use (switching templates, re-downloading), tight enough that one account
+# can't keep the compiler busy. Shared by both download endpoints.
+_pdf_rate_limit = user_rate_limit("pdf", 30, 600)
+
+
+def compiler_busy() -> HTTPException:
+    return HTTPException(status_code=503, detail="Lots of PDFs are being made right now. Please try again in a moment.",
+                         headers={"Retry-After": "10"})
+
+
+@app.get('/my-optimizations/{record_id}/pdf', dependencies=[Depends(_pdf_rate_limit)])
 def download_optimization_pdf(
     record_id: str,
     current_user: User = Depends(get_current_user),
@@ -1854,6 +1954,8 @@ def download_optimization_pdf(
     try:
         template = getattr(record, "selected_template", None) or "jakes_resume"
         pdf_bytes = generate_pdf_from_resume(record.optimized_yaml, template=template)
+    except CompilerBusy:
+        raise compiler_busy()
     except Exception as e:
         logger.error(f"PDF re-download error for record {record_id}: {e}")
         raise HTTPException(status_code=500, detail="PDF generation failed.")
@@ -1872,7 +1974,7 @@ def download_optimization_pdf(
 
 # ==================== PDF GENERATION ENDPOINT ====================
 
-@app.post('/generate-pdf')
+@app.post('/generate-pdf', dependencies=[Depends(_pdf_rate_limit)])
 def generate_pdf_endpoint(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -1928,6 +2030,8 @@ def generate_pdf_endpoint(
     # PDF compilation via Tectonic (with fallback to ReportLab)
     try:
         pdf_bytes = generate_pdf_from_resume(resume_yaml, template=template_name)
+    except CompilerBusy:
+        raise compiler_busy()
     except Exception as e:
         logger.error(f"PDF generation error for {current_user.id}: {e}")
         raise HTTPException(status_code=500, detail="PDF generation failed. Please try again.")

@@ -40,13 +40,16 @@ Two scoring modes are available.
 - Lists of strengths, critical improvements required, and recommended improvements
 
 ### AI Resume Optimization
-- Generates a tailored resume by integrating job-relevant keywords, rewriting bullet points with action verbs and quantified impact, and reordering skills sections by JD relevance
-- Accepts an optional `original_ats_score` parameter to skip re-running the baseline ATS calculation when it has already been computed by the client
+- Generates a tailored resume by integrating job-relevant keywords, rewriting bullet points with action verbs, and reordering skills sections by JD relevance
+- No invented numbers: every figure in a draft must appear in the original resume or profile pool. Drafts with other figures are retried with a critique; any that survive are returned in `unverified_figures` and flagged in the changelog
+- The baseline score is computed on the server (and reused from `ats_baselines` for 7 days when the same resume and JD were analysed); a client-sent `original_ats_score` is ignored
+- One generation at a time per account, across all workers
 - Hard guardrail: the education section is always restored verbatim from the original resume after LLM generation and cannot be altered under any circumstances
 - Computes a semantic diff between the original and optimized resume and returns a structured changelog covering skills added or removed, bullets enhanced per employer, projects added or removed, summary changes, and section-level additions or removals
 
 ### PDF Generation
 - Renders resume YAML through Jinja2 LaTeX templates (`jakes_resume`, `classic_ivy`, `compact_onepage`) and compiles with the bundled Tectonic binary (`bin/`); can also return raw `.tex`. Falls back to ReportLab if compilation is unavailable
+- 30 PDF requests per 10 minutes per account; at most `TECTONIC_MAX_CONCURRENCY` compiles per worker, and a request that waits longer than `TECTONIC_QUEUE_SECONDS` gets a 503
 - Accepts the optimized YAML from the request body or falls back to the user's stored base resume if none is provided
 - Streams PDF bytes directly in the response with no intermediate file written to disk
 
@@ -55,6 +58,8 @@ Two scoring modes are available.
 - Usage tracked in a dedicated `generation_usage` table keyed by user and ISO week start date
 - Every authentication response (`/auth/me`, login, signup) includes `weekly_usage`, `weekly_limit`, `daily_usage`, and `monthly_usage` so clients always have current counts
 - Returns HTTP 429 with a descriptive message when the weekly limit is reached
+- Days and months are counted in UTC
+- A rejected AI provider key returns 400 (never 401, which clients treat as a signed-out session)
 
 ### Optimization History
 - Every optimization run is persisted with the original score, optimized score, score improvement delta, match level, keywords added, and a list of improvements made
@@ -127,10 +132,10 @@ pip install -r requirements.txt
 uvicorn main:app --reload
 ```
 
-Optional env vars: `OPTIMIZE_MAX_RETRIES` (0-4, default 2; each retry costs one draft + one ATS LLM call), `ADMIN_CLEANUP_TOKEN` (sent as an `X-Cleanup-Token` header to `DELETE /admin/cleanup`), `CORS_ORIGINS` (comma-separated dashboard origins; localhost and `chrome-extension://` are always allowed), `DEBUG_DUMP=true`, `DASHBOARD_URL` (the website's address, default `http://localhost:5173`), `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` (GitHub OAuth app, needed for Chisel). `GOOGLE_CLIENT_IDS` (comma-separated OAuth client IDs allowed to sign in with Google: the extension's client and the dashboard's web client; defaults to the extension's).
+Optional env vars: `OPTIMIZE_MAX_RETRIES` (0-4, default 2; each retry costs one draft + one ATS LLM call), `ADMIN_CLEANUP_TOKEN` (sent as an `X-Cleanup-Token` header to `DELETE /admin/cleanup`), `CORS_ORIGINS` (comma-separated dashboard origins; localhost and `chrome-extension://` are always allowed), `DEBUG_DUMP=true`, `DASHBOARD_URL` (the website's address, default `http://localhost:5173`), `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` (GitHub OAuth app, needed for Chisel). `GOOGLE_CLIENT_IDS` (comma-separated OAuth client IDs allowed to sign in with Google: the extension's client and the dashboard's web client; defaults to the extension's). `COORDINATION_STORE` (`database`, the default, keeps rate limits and one-at-a-time guards in Postgres so all workers share them; `memory` keeps them per process, for tests), `TECTONIC_MAX_CONCURRENCY` (default 2) and `TECTONIC_QUEUE_SECONDS` (default 30).
 
 ```bash
-python -m pytest tests test_pillar1_byok.py                # DB-free (hardening, endpoints, profile and Chisel)
+COORDINATION_STORE=memory python -m pytest tests test_pillar1_byok.py   # DB-free (hardening, endpoints, profile and Chisel)
 python test_workflow.py                                     # needs Tectonic in bin/
 python test_latex_compilation.py                            # needs Tectonic in bin/
 

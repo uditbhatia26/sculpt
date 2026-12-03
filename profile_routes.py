@@ -23,7 +23,11 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field, field_validator
+import asyncio
+
+from sqlalchemy import text
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 from starlette.concurrency import run_in_threadpool
 
 from config import github_client as gh
@@ -31,6 +35,7 @@ from urllib.parse import urlencode
 
 from config.ai_allowance import ai_allowance
 from config.auth import create_scoped_token, decode_token, get_current_user
+from config.coordination import acquire_lease, release_lease
 from config.database import get_db
 from config.rate_limit import rate_limit
 from models.database_models import ProfileAchievement, ProfileProject, User
@@ -123,14 +128,93 @@ def chisel_period(user: User) -> tuple:
 
 
 def count_chisel_add(user: User) -> None:
-    """Record one add, starting a new period if none is running. Call inside the commit
-    that saves the project, so a failed generation is never counted."""
+    """The add rule, applied to an in-memory user: one more add, starting a new period if none
+    is running. claim_chisel_add() applies the same rule in the database, atomically."""
     used, ends = chisel_period(user)
     if ends is None:
         user.chisel_period_start = _now()
         used = 0
     user.chisel_period_adds = used + 1
     user.chisel_generations_used = (user.chisel_generations_used or 0) + 1
+
+
+# One statement that both checks the allowance and takes the add, so two requests can never
+# both pass the check (the row lock serializes them, and each re-checks against the other's
+# update). A period that has ended counts as none running: the add starts a new one.
+_CLAIM_ADD_SQL = text("""
+UPDATE users SET
+    chisel_period_start = CASE
+        WHEN chisel_period_start IS NULL OR chisel_period_start + (:days * INTERVAL '1 day') <= now()
+        THEN now() ELSE chisel_period_start END,
+    chisel_period_adds = CASE
+        WHEN chisel_period_start IS NULL OR chisel_period_start + (:days * INTERVAL '1 day') <= now()
+        THEN 1 ELSE chisel_period_adds + 1 END,
+    chisel_generations_used = chisel_generations_used + 1
+WHERE id = :uid
+  AND (chisel_period_start IS NULL
+       OR chisel_period_start + (:days * INTERVAL '1 day') <= now()
+       OR chisel_period_adds < :adds)
+  AND (SELECT count(*) FROM profile_projects WHERE user_id = :uid AND source = 'github') < :slots
+RETURNING chisel_period_start, chisel_period_adds, chisel_generations_used
+""")
+
+
+def claim_chisel_add(db: Session, user: User) -> bool:
+    """Take one Chisel add for this user if the plan allows it right now (an add left in the
+    period and a free slot). Runs in the caller's transaction, before the new project is
+    added, and is committed with it, so a failure afterwards takes nothing. Returns False if
+    the allowance was used up meanwhile (by a request on another tab or worker)."""
+    limits = CHISEL_LIMITS[_plan(user)]
+    row = db.execute(_CLAIM_ADD_SQL, {
+        "uid": user.id, "days": CHISEL_PERIOD_DAYS, "adds": limits["adds"], "slots": limits["slots"],
+    }).first()
+    if row is None:
+        return False
+    # The database already holds these values: record them without marking the user dirty
+    for field, value in zip(("chisel_period_start", "chisel_period_adds", "chisel_generations_used"), row):
+        set_committed_value(user, field, value)
+    return True
+
+
+_RESERVE_EDIT_SQL = text("""
+UPDATE profile_projects SET ai_edits_used = ai_edits_used + 1
+WHERE id = :pid AND user_id = :uid AND source = 'github' AND ai_edits_used < :edits
+RETURNING ai_edits_used
+""")
+_RELEASE_EDIT_SQL = text("""
+UPDATE profile_projects SET ai_edits_used = ai_edits_used - 1
+WHERE id = :pid AND user_id = :uid AND ai_edits_used > 0
+RETURNING ai_edits_used
+""")
+
+
+def reserve_ai_edit(db: Session, project: ProfileProject) -> bool:
+    """Take one of the project's AI edits before the model runs (atomic, so two revisions at
+    once can't both use the last edit). False when none is left."""
+    try:
+        used = db.execute(_RESERVE_EDIT_SQL, {"pid": project.id, "uid": project.user_id,
+                                              "edits": CHISEL_AI_EDITS}).scalar()
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    if used is None:
+        return False
+    set_committed_value(project, "ai_edits_used", used)
+    return True
+
+
+def release_ai_edit(db: Session, project: ProfileProject) -> None:
+    """Give back an edit taken by reserve_ai_edit() when the revision failed. Best-effort."""
+    try:
+        db.rollback()
+        used = db.execute(_RELEASE_EDIT_SQL, {"pid": project.id, "uid": project.user_id}).scalar()
+        db.commit()
+        if used is not None:
+            set_committed_value(project, "ai_edits_used", used)
+    except Exception as e:
+        db.rollback()
+        logger.error(f"[CHISEL] Could not give back an AI edit on project {project.id}: {e}")
 
 
 def chisel_status(user: User, db: Session, saved: int | None = None) -> dict:
@@ -262,8 +346,9 @@ def _github_http(e: gh.GitHubError, user: User, db: Session) -> HTTPException:
     return HTTPException(status_code=400, detail=str(e))
 
 
-# Users with a Chisel generation running in this worker (a double-click must not take two slots)
-_chisel_in_flight: set = set()
+# One Chisel generation per account at a time, across every worker (a double-click must not
+# run, and pay for, two). Longer than the slowest repository read plus generation.
+CHISEL_LEASE_SECONDS = 300
 
 
 # ================================================================ profile
@@ -483,9 +568,9 @@ async def chisel_create(
         raise HTTPException(status_code=409, detail="Connect GitHub first.")
 
     key = str(current_user.id)
-    if key in _chisel_in_flight:
+    lease = await run_in_threadpool(acquire_lease, "chisel", key, CHISEL_LEASE_SECONDS)
+    if lease is None:
         raise HTTPException(status_code=409, detail="Chisel is already working on a project for you. Wait for it to finish.")
-    _chisel_in_flight.add(key)
     try:
         def precheck():
             status = chisel_status(current_user, db)
@@ -521,6 +606,12 @@ async def chisel_create(
             raise HTTPException(status_code=502, detail="Chisel couldn't write three bullets for this project. Nothing was used up; please try again.")
 
         def save() -> dict:
+            # Take the add first, in the same transaction as the project, re-checking the
+            # allowance in the database: it may have been used up since the precheck
+            if not claim_chisel_add(db, current_user):
+                db.rollback()
+                raise HTTPException(status_code=403, detail=chisel_status(current_user, db)["reason"]
+                                    or "Your Chisel allowance is used up for now.")
             project = ProfileProject(
                 id=uuid.uuid4(),
                 user_id=current_user.id,
@@ -539,8 +630,6 @@ async def chisel_create(
                 ai_edits_used=0,
             )
             db.add(project)
-            # The add is counted in the same commit as the saved project
-            count_chisel_add(current_user)
             try:
                 db.commit()
             except Exception:
@@ -552,7 +641,7 @@ async def chisel_create(
         logger.info(f"[CHISEL] {current_user.email} generated bullets for {body.repo_full_name}")
         return out
     finally:
-        _chisel_in_flight.discard(key)
+        await asyncio.shield(run_in_threadpool(release_lease, "chisel", key, lease))
 
 
 class ChiselReviseRequest(BaseModel):
@@ -571,13 +660,23 @@ async def chisel_revise(
     project = await run_in_threadpool(_own_project, db, current_user, project_id)
     if project.source != "github":
         raise HTTPException(status_code=400, detail="Only Chisel projects can be revised by AI. Edit this one directly.")
-    if (project.ai_edits_used or 0) >= CHISEL_AI_EDITS:
+    llm = _server_llm()
+
+    # Take the edit before the model runs; it is given back if the revision fails
+    if not await run_in_threadpool(reserve_ai_edit, db, project):
         raise HTTPException(
             status_code=409,
             detail=f"You've used all {CHISEL_AI_EDITS} AI edits for this project. You can still edit the bullets yourself.",
         )
+    try:
+        return {"project": await _revise(project, body, current_user, db, llm)}
+    except BaseException:
+        await asyncio.shield(run_in_threadpool(release_ai_edit, db, project))
+        raise
 
-    llm = _server_llm()
+
+async def _revise(project: ProfileProject, body: "ChiselReviseRequest", current_user: User, db: Session, llm) -> dict:
+    """The revision itself; the caller holds one of the project's AI edits."""
     try:
         result = await build_chisel_revise_chain(llm).ainvoke({
             "bullets": "\n".join(f"- {b}" for b in (project.bullets or [])),
@@ -596,12 +695,15 @@ async def chisel_revise(
 
     def save() -> dict:
         project.bullets = bullets
-        project.ai_edits_used = (project.ai_edits_used or 0) + 1
         project.status = "draft"  # changed bullets need the user's approval again
-        db.commit()
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
         return project_out(project)
 
-    return {"project": await run_in_threadpool(save)}
+    return await run_in_threadpool(save)
 
 
 # ================================================================ projects (edit, add by hand, remove)

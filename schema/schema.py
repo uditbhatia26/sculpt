@@ -190,7 +190,9 @@ class DetailedATS(BaseModel):
 class OptimizeResumeRequest(BaseModel):
     job_desc:           Annotated[str, Field(..., description="Job Description provided by the user", min_length=50, max_length=MAX_JD_CHARS)]
     jd_cache_id:        Optional[str]   = Field(None,  description="ID of a previously parsed and cached JD. If provided, the LLM JD parse step is skipped.")
-    original_ats_score: Optional[float] = Field(None,  description="ATS score already computed by /calculate-ats-detailed. If provided, the original ATS LLM call is skipped.", ge=0, le=100)
+    # Accepted so older extension builds keep working, but ignored: the server uses the score it
+    # saved when this resume was analyzed against this job (or scores the resume itself).
+    original_ats_score: Optional[float] = Field(None,  description="Ignored. The server uses its own saved analysis of this resume against this job.", ge=0, le=100)
     ai_config:          Optional[AIProviderConfig] = Field(None, description="BYOK AI provider configuration (optional for standard users)")
     template:           Optional[str]   = Field(None, description="Target template: jakes_resume | classic_ivy | compact_onepage. Defaults to the user's saved template.")
 

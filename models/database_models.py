@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, DateTime, Text, Integer, Float, Date, UniqueConstraint, ForeignKey, Boolean
+from sqlalchemy import Column, String, DateTime, Text, Integer, BigInteger, Float, Date, UniqueConstraint, ForeignKey, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
@@ -83,6 +83,9 @@ class OptimizedResume(Base):
     score_improvement   = Column(Float, nullable=False)
     match_level         = Column(String, nullable=True)                         # Excellent/Good/Fair/Poor
     optimized_yaml      = Column(Text, nullable=False)
+    # The base resume this version was made from, so "Explain changes" compares against the
+    # resume as it was then, even after the user uploads a new one
+    original_yaml       = Column(Text, nullable=True)
     resume_latex        = Column(Text, nullable=True)
     selected_template   = Column(String, default="jakes_resume")
     keywords_added      = Column(JSONB, nullable=True)                          # List[str]
@@ -189,6 +192,39 @@ class AIDailyUsage(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "day", "bucket", name="uq_ai_daily_usage_user_day_bucket"),
     )
+
+
+class ATSBaseline(Base):
+    """The server's own ATS score for one resume against one job, saved by "Analyze".
+    /optimize-resume reads its "before" score from here instead of trusting the client."""
+    __tablename__ = "ats_baselines"
+
+    user_id     = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    jd_hash     = Column(String(64), primary_key=True)      # main.jd_hash() of the job text
+    resume_hash = Column(String(64), primary_key=True)      # SHA-256 of the resume YAML scored
+    score       = Column(Float, nullable=False)
+    created_at  = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class RateLimitHit(Base):
+    """Requests per (bucket, caller) per fixed window, shared by every worker (config/coordination.py)."""
+    __tablename__ = "rate_limit_hits"
+
+    bucket       = Column(String(32), primary_key=True)
+    key          = Column(String(128), primary_key=True)    # client IP or "u:<user id>"
+    window_start = Column(BigInteger, primary_key=True)     # unix seconds, a multiple of the window
+    count        = Column(Integer, nullable=False, default=0)
+
+
+class Lease(Base):
+    """One-at-a-time locks shared by every worker, e.g. one generation per account.
+    A lease expires on its own, so a crashed worker can't hold one forever."""
+    __tablename__ = "leases"
+
+    kind        = Column(String(32), primary_key=True)      # generation | chisel
+    key         = Column(String(64), primary_key=True)      # the user id
+    token       = Column(String(64), nullable=False)        # who holds it
+    expires_at  = Column(DateTime(timezone=True), nullable=False)
 
 
 class Payment(Base):

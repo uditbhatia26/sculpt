@@ -1,18 +1,16 @@
-"""Small in-memory sliding-window rate limiter (per process).
+"""Rate limits, shared by every worker (see config/coordination.py for where counts live).
 
-Usage:  @app.post(...)  def f(request: Request, _=Depends(rate_limit("login", 10, 60))): ...
-Limits are per client IP and per bucket name. Good enough for a single uvicorn
-worker; swap for Redis/slowapi when scaling out.
+Usage:
+    @app.post(..., dependencies=[Depends(rate_limit("login", 10, 60))])        per client IP
+    @app.post(..., dependencies=[Depends(user_rate_limit("pdf", 30, 600))])    per signed-in user
 """
 import os
-import time
-import threading
-from collections import defaultdict, deque
 
-from fastapi import HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 
-_hits: dict = defaultdict(deque)
-_lock = threading.Lock()
+from config import coordination
+from config.auth import get_current_user
+from config.coordination import reset_rate_limits  # noqa: F401  (test helper, re-exported)
 
 
 def client_ip(request: Request) -> str:
@@ -49,26 +47,28 @@ def client_ip(request: Request) -> str:
 _client_ip = client_ip  # older name, kept for callers that import it
 
 
+def check(bucket: str, key: str, max_calls: int, window_seconds: int) -> None:
+    """Count one request for `key`; raise 429 with Retry-After when it is over the limit.
+    Blocking (database round trip): FastAPI runs the dependencies below on a worker thread;
+    from async code, call it through run_in_threadpool."""
+    wait = coordination.hit(bucket, key, max_calls, window_seconds)
+    if wait is not None:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many requests. Try again in {wait} seconds.",
+            headers={"Retry-After": str(wait)},
+        )
+
+
 def rate_limit(bucket: str, max_calls: int, window_seconds: int):
+    """Dependency: at most max_calls per window per client IP."""
     def dependency(request: Request):
-        key = (bucket, _client_ip(request))
-        now = time.monotonic()
-        with _lock:
-            q = _hits[key]
-            while q and now - q[0] > window_seconds:
-                q.popleft()
-            if len(q) >= max_calls:
-                retry = max(1, int(window_seconds - (now - q[0])))
-                raise HTTPException(
-                    status_code=429,
-                    detail=f"Too many requests. Try again in {retry} seconds.",
-                    headers={"Retry-After": str(retry)},
-                )
-            q.append(now)
+        check(bucket, _client_ip(request), max_calls, window_seconds)
     return dependency
 
 
-def reset_rate_limits():
-    """Test helper."""
-    with _lock:
-        _hits.clear()
+def user_rate_limit(bucket: str, max_calls: int, window_seconds: int):
+    """Dependency: at most max_calls per window per signed-in account, whatever its IP."""
+    def dependency(user=Depends(get_current_user)):
+        check(bucket, f"u:{user.id}", max_calls, window_seconds)
+    return dependency

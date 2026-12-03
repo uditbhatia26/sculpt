@@ -364,14 +364,15 @@ OPTIMIZATION STRATEGY:
 2. **EXPERIENCE BULLET ENHANCEMENT**
    For each bullet point:
    - Start with strong action verb (Led, Architected, Optimized, Delivered)
-   - Add specific metrics (%, $, time saved, scale)
-   - Include relevant technologies from JD
-   - Show IMPACT, not just responsibilities
+   - Keep every metric the original states, exactly as stated (%, $, time saved, scale)
+   - Name the technologies the candidate actually used, preferring the JD's names for them
+   - Show IMPACT, not just responsibilities, using only outcomes the source gives
    - Use STAR format when possible (Situation, Task, Action, Result)
-   
-   Example transformation:
+
+   Example transformation (the original says the services used Python and FastAPI, and gives no numbers):
    BEFORE: "Worked on backend services"
-   AFTER: "Architected and deployed 5 microservices using Python and FastAPI, reducing API latency by 40% and handling 10K+ requests/second"
+   AFTER: "Built and maintained backend REST services in Python and FastAPI, owning API design and deployment"
+   The AFTER adds no number, because the original gives none.
 
 3. **SMART ADDONS INTEGRATION**
    - Evaluate each addon for relevance to JD (score 1-10)
@@ -387,14 +388,17 @@ OPTIMIZATION STRATEGY:
    - Include proficiency levels if meaningful
    - Remove outdated/irrelevant skills
 
-5. **ACHIEVEMENT QUANTIFICATION**
-   - Convert vague statements to quantified achievements
-   - Use numbers, percentages, timeframes
-   - Examples: "Improved performance by 50%", "Managed team of 8", "Reduced costs by $100K"
-   - If exact numbers unknown, use realistic estimates with context
+5. **NUMBERS: ONLY THE CANDIDATE'S OWN**
+   - Every number in your output (percentages, counts, amounts, durations, team sizes,
+     user counts, speed-ups) MUST already appear in the ORIGINAL RESUME or the ADDONS.
+   - Keep the numbers the source gives and move them where they have the most impact.
+   - Where the source gives no number, make the bullet concrete with scope, technology and
+     outcome in words. NEVER estimate, round up or invent a figure, however plausible.
+   - Drafts are checked automatically: any number not found in the source is rejected.
 
 STRICT CONSTRAINTS:
 ❌ NO FABRICATION: Never invent:
+   - Numbers, metrics or results of any kind (see rule 5)
    - Technologies you didn't use
    - Projects you didn't work on
    - Achievements that didn't happen
@@ -413,7 +417,7 @@ STRICT CONSTRAINTS:
    - More specific descriptions
    - Relevant keyword integration
    - Better formatting and structure
-   - Quantifying impacts (if reasonable)
+   - Surfacing numbers the source already contains
    - Reordering for relevance
 
 OUTPUT REQUIREMENTS:
@@ -429,8 +433,8 @@ TEMPLATE_GUIDANCE = {
     "compact_onepage": (
         "LAYOUT & LENGTH CONSTRAINT (Compact 1-Page Layout):\n"
         "- Target: Strictly guarantee a crisp 1-page fit.\n"
-        "- Bullet Phrasing: Enforce strict character brevity. Write punchy, high-signal 1-line statements (maximum 2 lines only if exceptional metrics).\n"
-        "- Experience: Limit to top 3-4 high-impact bullets per role. Trim secondary responsibilities and prioritize quantifiable results.\n"
+        "- Bullet Phrasing: Enforce strict character brevity. Write punchy, high-signal 1-line statements (maximum 2 lines only for an exceptional result the source states).\n"
+        "- Experience: Limit to top 3-4 high-impact bullets per role. Trim secondary responsibilities and prioritize results the source quantifies.\n"
         "- Projects: Limit highlights to 2-3 concise bullets focusing on core architecture and outcomes."
     ),
     "classic_ivy": (
@@ -441,7 +445,7 @@ TEMPLATE_GUIDANCE = {
     ),
     "jakes_resume": (
         "LAYOUT & TONE CONSTRAINT (Standard Tech / Jake's Resume):\n"
-        "- Focus: Maximum technical ATS impact using the Google XYZ / STAR format (Accomplished [X] as measured by [Y], by doing [Z]).\n"
+        "- Focus: Maximum technical ATS impact using the Google XYZ / STAR format (Accomplished [X] as measured by [Y], by doing [Z]); include [Y] only when the source gives that measure, never an invented one.\n"
         "- Technologies: List each project's technologies in its `stack` field (the template prints them in the project heading). Keep `name` to the project's own name, exactly as given; never append the stack or anything else to it. Naturally weave core technical keywords into experience bullets.\n"
         "- Skills: High density, logical categorization of programming languages, frameworks, cloud, and tools."
     ),
@@ -469,13 +473,14 @@ TARGET TEMPLATE & LAYOUT GUIDANCE:
 Generate an optimized resume that:
 1. Maximizes ATS score (target: 85+)
 2. Naturally integrates relevant keywords
-3. Enhances bullets with metrics and impact
+3. Enhances bullets with clearer impact, using only numbers found in the original resume or addons
 4. Follows the target template layout and length guidance above
 5. Smartly incorporates relevant addons
 6. Maintains 100% truthfulness
 7. Copies the education section VERBATIM from the original resume — zero changes allowed
 
 IMPORTANT REMINDER: The education section must be reproduced character-for-character from the original resume. Any deviation is a critical error.
+Every number you write must already appear in the ORIGINAL RESUME or the ADDONS. A number that appears in neither is a critical error.
 
 Output ONLY the optimized resume in clean YAML format. No markdown, no explanations.
 """
@@ -488,7 +493,7 @@ Explain clearly, concisely, and insightfully WHAT changes were made and WHY each
 
 Highlight:
 1. Summary Rationale: How the professional summary / title was repositioned to immediately hook the hiring manager.
-2. Key Bullet Enhancements: Select 3 to 6 of the most impactful bullet transformations across experience and projects. For each, show what was enhanced (quantified impact, active verbs, STAR format, key tech stack).
+2. Key Bullet Enhancements: Select 3 to 6 of the most impactful bullet transformations across experience and projects. For each, show what was enhanced (existing metrics surfaced, active verbs, STAR format, key tech stack).
 3. Skills Strategy: What keywords or technical domains were added or reprioritized to match the job requirements.
 4. Factual Integrity: Emphasize that education, job titles, companies, and actual history remained truthful and untampered.
 """

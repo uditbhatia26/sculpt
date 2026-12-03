@@ -24,6 +24,7 @@ import main
 import profile_routes as pr
 from config import auth
 from config import github_client as gh
+from config import coordination
 from config.rate_limit import reset_rate_limits
 from main import app, get_current_user, get_db
 
@@ -73,7 +74,7 @@ def chain_returning(result=None, error=None):
 class Base(unittest.TestCase):
     def setUp(self):
         reset_rate_limits()
-        pr._chisel_in_flight.clear()
+        coordination.reset_leases()
         self.user = make_user()
         self.db = MagicMock()
         app.dependency_overrides[get_current_user] = lambda: self.user
@@ -199,13 +200,18 @@ class TestManualLimits(unittest.TestCase):
 class TestChiselCreate(Base):
     BODY = {"repo_full_name": "jane/proj", "role": "I built all of it"}
 
-    def _post(self, body=None, digest=DIGEST, digest_error=None, result=GOOD, llm_error=None, status=CAN_ADD):
+    def _post(self, body=None, digest=DIGEST, digest_error=None, result=GOOD, llm_error=None, status=CAN_ADD,
+              claim=None):
         self.db.query.return_value.filter.return_value.first.return_value = None  # no duplicate
         client = MagicMock()
         client.repo_digest = AsyncMock(return_value=digest, side_effect=digest_error)
+        # The database applies count_chisel_add's rule atomically; in memory here
+        claim = claim or MagicMock(side_effect=lambda db, user: pr.count_chisel_add(user) or True)
+        self.claim = claim
         with patch.object(pr.gh, "GitHub", return_value=client), \
              patch.object(pr, "build_server_llm", return_value=object()), \
              patch.object(pr, "build_chisel_chain", chain_returning(result, llm_error)), \
+             patch.object(pr, "claim_chisel_add", claim), \
              patch.object(pr, "chisel_status", return_value=status):
             return self.client.post("/chisel/projects", json=body or self.BODY)
 
@@ -220,6 +226,19 @@ class TestChiselCreate(Base):
         self.assertEqual(self.user.chisel_period_adds, 1)
         self.assertIsNotNone(self.user.chisel_period_start)
         self.db.add.assert_called_once()
+        self.claim.assert_called_once()
+        self.db.commit.assert_called_once()   # the add and the project are saved together
+        self.assertFalse(coordination.lease_is_held("chisel", str(self.user.id)))
+
+    def test_allowance_used_up_meanwhile_saves_nothing(self):
+        # Another tab or worker took the last add between the precheck and the save
+        res = self._post(claim=MagicMock(return_value=False),
+                         status={**CAN_ADD, "can_add": False, "reason": "You've used your 1 GitHub add for this period."})
+        self.assertEqual(res.status_code, 403)
+        self.assertIn("used your 1 GitHub add", res.json()["detail"])
+        self.db.add.assert_not_called()
+        self.db.commit.assert_not_called()
+        self.assertFalse(coordination.lease_is_held("chisel", str(self.user.id)))
 
     def test_limit_reached_is_refused_before_anything_runs(self):
         res = self._post(status={**CAN_ADD, "can_add": False, "reason": "You've used your free Chisel project."})
@@ -252,9 +271,15 @@ class TestChiselCreate(Base):
         self.assertEqual(self.user.chisel_period_adds, 0)
 
     def test_double_click_does_not_take_two_slots(self):
-        pr._chisel_in_flight.add(str(self.user.id))
+        token = coordination.acquire_lease("chisel", str(self.user.id), 60)   # another request is running
         self.assertEqual(self._post().status_code, 409)
         self.assertEqual(self.user.chisel_period_adds, 0)
+        self.assertTrue(coordination.lease_is_held("chisel", str(self.user.id)))  # still the other one's
+        coordination.release_lease("chisel", str(self.user.id), token)
+
+    def test_lease_is_released_after_a_failure(self):
+        self._post(llm_error=Exception("provider down"))
+        self.assertFalse(coordination.lease_is_held("chisel", str(self.user.id)))
 
     def test_unverified_email_blocked(self):
         self.user.email_verified = False
@@ -265,10 +290,27 @@ class TestChiselCreate(Base):
 
 
 class TestChiselRevise(Base):
+    @staticmethod
+    def _reserve(db, project):
+        """The database's conditional increment, in memory."""
+        if project.ai_edits_used >= pr.CHISEL_AI_EDITS:
+            return False
+        project.ai_edits_used += 1
+        return True
+
+    @staticmethod
+    def _release(db, project):
+        project.ai_edits_used = max(0, project.ai_edits_used - 1)
+
     def _revise(self, project, result=GOOD, llm_error=None):
         self.db.query.return_value.filter.return_value.first.return_value = project
+        self.reserve = MagicMock(side_effect=self._reserve)
+        self.release = MagicMock(side_effect=self._release)
+        self.chain = chain_returning(result, llm_error)
         with patch.object(pr, "build_server_llm", return_value=object()), \
-             patch.object(pr, "build_chisel_revise_chain", chain_returning(result, llm_error)):
+             patch.object(pr, "reserve_ai_edit", self.reserve), \
+             patch.object(pr, "release_ai_edit", self.release), \
+             patch.object(pr, "build_chisel_revise_chain", self.chain):
             return self.client.post(f"/chisel/projects/{project.id}/revise", json={"instruction": "make them shorter"})
 
     def test_revision_uses_one_of_three_edits_and_needs_reapproval(self):
@@ -278,20 +320,88 @@ class TestChiselRevise(Base):
         self.assertEqual(project.ai_edits_used, 2)
         self.assertEqual(project.status, "draft")
         self.assertEqual(res.json()["project"]["ai_edits_left"], 1)
+        self.reserve.assert_called_once()
+        self.release.assert_not_called()
 
     def test_fourth_edit_is_refused(self):
         project = make_project(ai_edits_used=3)
         res = self._revise(project)
         self.assertEqual(res.status_code, 409)
         self.assertIn("edit the bullets yourself", res.json()["detail"])
+        self.chain.assert_not_called()   # no model call once the edits are used up
 
     def test_failed_revision_is_not_counted(self):
         project = make_project(ai_edits_used=1)
         self.assertEqual(self._revise(project, llm_error=Exception("down")).status_code, 502)
         self.assertEqual(project.ai_edits_used, 1)
+        self.release.assert_called_once()
+
+    def test_too_few_bullets_is_not_counted(self):
+        project = make_project(ai_edits_used=2)
+        res = self._revise(project, result=SimpleNamespace(project_name="P", summary="", tech_stack=[], bullets=["one"]))
+        self.assertEqual(res.status_code, 502)
+        self.assertEqual(project.ai_edits_used, 2)
+
+    def test_failed_save_is_not_counted(self):
+        project = make_project(ai_edits_used=0)
+        self.db.commit.side_effect = Exception("db down")
+        client = TestClient(app, raise_server_exceptions=False)
+        self.db.query.return_value.filter.return_value.first.return_value = project
+        with patch.object(pr, "build_server_llm", return_value=object()), \
+             patch.object(pr, "reserve_ai_edit", MagicMock(side_effect=self._reserve)), \
+             patch.object(pr, "release_ai_edit", MagicMock(side_effect=self._release)), \
+             patch.object(pr, "build_chisel_revise_chain", chain_returning(GOOD)):
+            res = client.post(f"/chisel/projects/{project.id}/revise", json={"instruction": "shorter"})
+        self.assertEqual(res.status_code, 500)
+        self.assertEqual(project.ai_edits_used, 0)
 
     def test_manual_projects_are_edited_by_hand(self):
         self.assertEqual(self._revise(make_project(source="manual")).status_code, 400)
+
+
+class TestChiselCounterStatements(unittest.TestCase):
+    """The counters change in one conditional statement each, so concurrent requests on any
+    number of workers can't overshoot them."""
+
+    def test_add_is_claimed_only_while_the_plan_allows_it(self):
+        db = MagicMock()
+        start = NOW
+        db.execute.return_value.first.return_value = (start, 1, 4)
+        user = make_user(plan="pro")
+        with patch.object(pr, "set_committed_value", lambda obj, k, v: setattr(obj, k, v)):
+            self.assertTrue(pr.claim_chisel_add(db, user))
+        sql, params = str(db.execute.call_args.args[0]), db.execute.call_args.args[1]
+        self.assertIn("chisel_period_adds < :adds", sql)
+        self.assertIn("source = 'github') < :slots", sql)
+        self.assertEqual((params["adds"], params["slots"], params["days"]), (5, 5, 30))
+        self.assertEqual((user.chisel_period_start, user.chisel_period_adds, user.chisel_generations_used), (start, 1, 4))
+
+    def test_no_row_means_the_allowance_was_used_up(self):
+        db = MagicMock()
+        db.execute.return_value.first.return_value = None
+        user = make_user()
+        self.assertFalse(pr.claim_chisel_add(db, user))
+        self.assertEqual(user.chisel_period_adds, 0)
+        self.assertEqual(db.execute.call_args.args[1]["adds"], 1)   # the free plan's allowance
+
+    def test_edit_is_reserved_only_while_edits_remain(self):
+        db = MagicMock()
+        db.execute.return_value.scalar.return_value = 2
+        project = make_project(user_id=uuid.uuid4(), ai_edits_used=1)
+        with patch.object(pr, "set_committed_value", lambda obj, k, v: setattr(obj, k, v)):
+            self.assertTrue(pr.reserve_ai_edit(db, project))
+        self.assertIn("ai_edits_used < :edits", str(db.execute.call_args.args[0]))
+        self.assertEqual(project.ai_edits_used, 2)
+        db.commit.assert_called_once()
+
+        db.execute.return_value.scalar.return_value = None   # the last edit was already taken
+        self.assertFalse(pr.reserve_ai_edit(db, make_project(user_id=uuid.uuid4(), ai_edits_used=3)))
+
+    def test_release_never_raises(self):
+        db = MagicMock()
+        db.execute.side_effect = Exception("db down")
+        pr.release_ai_edit(db, make_project(user_id=uuid.uuid4()))
+        db.rollback.assert_called()
 
 
 class TestProjects(Base):
@@ -403,6 +513,7 @@ class TestProfilePool(unittest.TestCase):
             with patch.object(main, "resolve_request_llm", return_value=object()), \
                  patch.object(main, "get_or_parse_jd", AsyncMock(return_value=(jd, "id"))), \
                  patch.object(main, "optimize_resume_agentic", workflow), \
+                 patch.object(main, "load_baseline", return_value=60.0), \
                  patch.object(main, "reserve_generation_slot", return_value=(main.get_week_start(), 1)), \
                  patch.object(main, "build_profile_addons", return_value="PROFILE POOL. x"), \
                  patch.object(main, "get_daily_usage", return_value=1), \

@@ -16,6 +16,9 @@ from unittest.mock import MagicMock, patch
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+# No database in these tests: rate limits and leases stay in memory
+os.environ.setdefault("COORDINATION_STORE", "memory")
+
 # Ensure backend root is on path
 backend_dir = os.path.dirname(os.path.abspath(__file__))
 if backend_dir not in sys.path:
