@@ -1,0 +1,23 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    env:
+      # The tests never connect to a database: the engine is created, never used,
+      # and rate limits and leases stay in memory.
+      DATABASE_URL: postgresql://user:pass@localhost/test
+      JWT_SECRET_KEY: ci-secret
+      COORDINATION_STORE: memory
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest tests -q

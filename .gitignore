@@ -36,3 +36,5 @@ bin/
 exp.ipynb
 seed_test_user.py
 .python-version
+# Local uv project files (the image installs from requirements.txt)
+pyproject.toml

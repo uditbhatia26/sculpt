@@ -1,156 +1,194 @@
-# Sculpt – AI Resume Optimizer · Backend API
+# Sculpt API
 
-Sculpt's backend is a REST API that handles user authentication, resume storage and parsing, job description processing, ATS compatibility scoring, and AI-driven resume optimization. It is built with FastAPI and backed by a Neon PostgreSQL database.
+**The backend behind [Sculpt](https://resumesculpt.app), an AI resume tailor that rewrites your resume for every job without inventing anything you haven't done.**
+
+[![Tests](https://github.com/uditbhatia26/sculpt/actions/workflows/tests.yml/badge.svg)](https://github.com/uditbhatia26/sculpt/actions/workflows/tests.yml)
+![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![LangGraph](https://img.shields.io/badge/LangGraph-1C3C3C?logo=langchain&logoColor=white)
+![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)
+
+[Live site](https://resumesculpt.app) · [Chrome extension](https://chromewebstore.google.com/detail/fhfaolgdobpangclgiimahkpacijljnb) · [Website repo](https://github.com/uditbhatia26/sculpt-lp) · [Extension repo](https://github.com/uditbhatia26/resume-optim-extension)
+
+---
+
+## What is Sculpt?
+
+Tailoring a resume for every application takes hours, so most people send the same one everywhere. AI tools make it faster but fill the gaps with made-up claims like "improved performance by 40%", which fall apart in an interview.
+
+Sculpt rewrites your **real** experience to match each job. You set up a profile once: your resume, projects and achievements. Then, on any job post, the Chrome extension:
+
+1. picks up the job description,
+2. scores how well your resume fits,
+3. generates a version written for that role, as a typeset PDF,
+4. lists every change it made.
+
+Every fact and number in the result has to come from you.
+
+This repository is the API that powers the website and the extension: authentication, resume parsing, scoring, the AI workflow, PDF generation, the profile pool, GitHub-based project writing ("Chisel") and billing.
+
+---
+
+## The AI workflow
+
+Resume generation runs as a **LangGraph** state machine in the *evaluator–optimizer* pattern. One LLM node drafts, a chain of checkers judges the draft, and any failed check writes feedback that sends the draft back for another attempt.
+
+```mermaid
+flowchart TD
+    START([START]) --> INGEST[node_ingest<br/>page budget, retry limit, baseline score]
+    INGEST --> DRAFT[node_draft · LLM<br/>rewrite the resume for the job]
+    DRAFT --> GUARD[node_factual_guardrails · code<br/>restore facts, catch invented numbers]
+    GUARD --> PAGE[node_page_budget · Tectonic<br/>compile the PDF, count pages]
+    PAGE --> ATS[node_ats_evaluator · LLM<br/>weighted score against the job]
+    ATS --> ROUTER{all checks pass?}
+    ROUTER -- yes --> FINAL[node_finalize<br/>keep the best truthful attempt]
+    ROUTER -- "no, retries left" --> DRAFT
+    ROUTER -- "no, retries used up" --> FINAL
+    FINAL --> END([END])
+```
+
+| Node | Kind | What it does |
+|---|---|---|
+| `node_ingest` | code | Sets the page budget from the template (1 or 2 pages), the retry limit and the baseline score to beat. |
+| `node_draft` | LLM | Rewrites the resume for the job, using template guidance and the user's profile pool. Retries start from the best draft so far, with the previous attempt's critique. |
+| `node_factual_guardrails` | code, 0 tokens | Restores education and contact details verbatim. Extracts every figure from the draft and fails it if any number isn't in the original resume or profile. |
+| `node_page_budget` | Tectonic | Renders the Jinja2 LaTeX template, compiles the PDF in memory and checks the page count. |
+| `node_ats_evaluator` | LLM, structured output | Scores the draft: keywords 40%, skills 30%, experience 20%, formatting 10%. Flags a drop below the baseline. |
+| `node_finalize` | code | Keeps the best attempt, ranked by: no invented figures, then fits the page budget, then highest score. Reports keywords added and anything to double-check. |
+
+Each attempt makes two LLM calls (one draft, one score). By default a run makes at most three attempts (`OPTIMIZE_MAX_RETRIES`). The source is in [`models/workflow.py`](models/workflow.py).
 
 ---
 
 ## Features
 
-### Authentication and User Management
-- Email and password signup and login with bcrypt password hashing
-- JWT tokens with a 24-hour expiry and a `/auth/refresh` endpoint for silent renewal
-- Google OAuth support — verifies Google access tokens against the userinfo endpoint and creates or signs in the corresponding user automatically
-- Email verification on signup via a one-time token link (24-hour expiry, 60-second resend throttle)
-- Plan-based access control: `free` and `pro`
-
-### Resume Upload and Parsing
-- Accepts PDF (up to 50 pages) and DOCX uploads up to 2 MB, with resume text capped at 12,000 characters
-- Validates files via magic-byte check and content type
-- Extracts text via PyPDF2 and converts it to a structured YAML representation using an LLM
-- One active resume stored per user; new uploads replace the previous one
-
-### Job Description Processing and Caching
-- Parses raw job description text into structured fields: `job_title`, `skills`, and a normalized `job_description`
-- Results are cached by SHA-256 hash of the raw input text — identical job descriptions skip the LLM entirely on subsequent requests
-- Returns a `jd_cache_id` that clients pass to downstream endpoints to eliminate redundant parsing calls
-
-### ATS Scoring
-Two scoring modes are available.
-
-**Basic** — returns a single integer score from 0 to 100 with a plain-text reason.
-
-**Detailed** — returns a full structured breakdown used by the extension:
-- Keyword analysis: matched keywords, missing critical keywords, missing important keywords, and a keyword density score
-- Skills analysis: matched and missing technical skills, matched and missing soft skills, and an overall skills alignment score
-- Experience alignment: relevant years detected versus required, role alignment rating, and an experience score
-- Formatting score: section clarity, standard header usage, bullet point quality, and readability
-- Weighted overall score (keywords 40%, skills 30%, experience 20%, formatting 10%)
-- Match level classification: Excellent, Good, Fair, or Poor
-- ATS pass likelihood: High, Medium, or Low
-- Lists of strengths, critical improvements required, and recommended improvements
-
-### AI Resume Optimization
-- Generates a tailored resume by integrating job-relevant keywords, rewriting bullet points with action verbs, and reordering skills sections by JD relevance
-- No invented numbers: every figure in a draft must appear in the original resume or profile pool. Drafts with other figures are retried with a critique; any that survive are returned in `unverified_figures` and flagged in the changelog
-- The baseline score is computed on the server (and reused from `ats_baselines` for 7 days when the same resume and JD were analysed); a client-sent `original_ats_score` is ignored
-- One generation at a time per account, across all workers
-- Hard guardrail: the education section is always restored verbatim from the original resume after LLM generation and cannot be altered under any circumstances
-- Computes a semantic diff between the original and optimized resume and returns a structured changelog covering skills added or removed, bullets enhanced per employer, projects added or removed, summary changes, and section-level additions or removals
-
-### PDF Generation
-- Renders resume YAML through Jinja2 LaTeX templates (`jakes_resume`, `classic_ivy`, `compact_onepage`) and compiles with the bundled Tectonic binary (`bin/`); can also return raw `.tex`. Falls back to ReportLab if compilation is unavailable
-- 30 PDF requests per 10 minutes per account; at most `TECTONIC_MAX_CONCURRENCY` compiles per worker, and a request that waits longer than `TECTONIC_QUEUE_SECONDS` gets a 503
-- Accepts the optimized YAML from the request body or falls back to the user's stored base resume if none is provided
-- Streams PDF bytes directly in the response with no intermediate file written to disk
-
-### Usage Limits and Plan Enforcement
-- Weekly generation limits enforced per plan: Free = 5 per week, Pro = 30 per week
-- Usage tracked in a dedicated `generation_usage` table keyed by user and ISO week start date
-- Every authentication response (`/auth/me`, login, signup) includes `weekly_usage`, `weekly_limit`, `daily_usage`, and `monthly_usage` so clients always have current counts
-- Returns HTTP 429 with a descriptive message when the weekly limit is reached
-- Days and months are counted in UTC
-- A rejected AI provider key returns 400 (never 401, which clients treat as a signed-out session)
-
-### Optimization History
-- Every optimization run is persisted with the original score, optimized score, score improvement delta, match level, keywords added, and a list of improvements made
-- `/my-optimizations` returns the full history for the authenticated user, ordered newest first
-
-### Admin
-- `/admin/cleanup` deletes local debug dump files older than a configurable number of days, protected by a static secret token
+- **Resume parsing:** PDF and DOCX uploads, converted by an LLM into structured YAML.
+- **Job description parsing:** structured output (title, skills, description), cached in Postgres by SHA-256 hash so the same job is never parsed twice.
+- **Detailed ATS scoring:** matched and missing keywords and skills, experience alignment, formatting, strengths and improvements.
+- **Tailored resumes with a change log:** skills added, bullets rewritten per company, projects brought in, summary changes, and an on-demand "explain changes".
+- **LaTeX PDFs:** three templates (`jakes_resume`, `classic_ivy`, `compact_onepage`) compiled with Tectonic, with the `.tex` source available too.
+- **Profile pool:** approved projects and achievements the optimizer may draw on when they fit a job.
+- **Chisel:** reads a GitHub repository the user contributed to (README, file tree, key source files) and writes resume bullets from it.
+- **Any LLM provider:** OpenAI, Anthropic, Google Gemini, Groq and OpenRouter, with bring-your-own-key for entitled users.
+- **Accounts:** email and password, Google sign-in, GitHub OAuth, email verification and password reset.
+- **Plans and billing:** weekly quotas (Free 5, Pro 30) reserved atomically and refunded on failure, plus Razorpay subscriptions with signed webhooks.
+- **Production hardening:**
+  - rate limits and one-at-a-time locks shared across workers through Postgres
+  - a cap on concurrent LaTeX compiles
+  - strict CORS
+  - encrypted GitHub tokens
 
 ---
 
-## Endpoints
+## Tech stack
 
-| Method | Path | Description |
-|--------|------|-------------|
-| `POST` | `/auth/signup` | Create a new account and send a verification email |
-| `POST` | `/auth/login` | Authenticate and receive a JWT |
-| `POST` | `/auth/google` | Google OAuth login or signup |
-| `GET`  | `/auth/me` | Retrieve profile and current usage stats |
-| `POST` | `/auth/refresh` | Silently renew an expiring JWT |
-| `GET`  | `/auth/verify-email` | Verify email address via one-time token |
-| `POST` | `/auth/forgot-password` | Email a password-reset link (generic response) |
-| `GET` / `POST` | `/auth/reset-password` | Reset form page / set a new password with the emailed token |
-| `DELETE` | `/auth/me` | Permanently delete the account |
-| `POST` | `/validate-key` | Validate a BYOK provider key (entitled users) |
-| `POST` | `/explain-changes` | AI explanation of what changed and why |
-| `GET`  | `/my-optimizations/{id}/pdf` | Re-download a past optimization as PDF |
-| `GET/PATCH` | `/admin/users...` | Admin user list, BYOK and plan toggles |
-| `POST` | `/auth/resend-verification` | Resend the verification email |
-| `POST` | `/upload-resume` | Upload a PDF and parse it to YAML |
-| `GET`  | `/my-resume` | Retrieve the stored resume YAML |
-| `POST` | `/parse-jd` | Parse and cache a job description |
-| `POST` | `/calculate-ats-detailed` | Run a detailed ATS analysis |
-| `POST` | `/optimize-resume` | Generate an optimized resume |
-| `POST` | `/generate-pdf` | Render a resume YAML to a downloadable PDF |
-| `GET`  | `/my-optimizations` | Retrieve optimization history |
-
----
-
-## Stack
-
-| Component | Technology |
+| Area | Technology |
 |---|---|
-| API framework | FastAPI |
-| Database | PostgreSQL via Neon, SQLAlchemy ORM |
-| LLM integration | LangChain: OpenAI, Anthropic, Google, Groq, OpenRouter (server default or user key) |
-| PDF generation | Jinja2 + Tectonic (LaTeX), ReportLab fallback |
-| Workflow | LangGraph (draft → guardrails → page budget → ATS → retry) |
-| PDF text extraction | PyPDF2 |
-| Authentication | bcrypt, python-jose (JWT) |
-| Transactional email | smtplib over Gmail SMTP |
+| API | FastAPI, Pydantic |
+| AI | LangChain, LangGraph, structured output across 5 LLM providers |
+| Database | PostgreSQL (Neon), SQLAlchemy, Alembic migrations |
+| Documents | Jinja2 + Tectonic (LaTeX), PyPDF2, python-docx |
+| Auth | JWT (python-jose), bcrypt, Google and GitHub OAuth |
+| Payments | Razorpay subscriptions and webhooks |
+| Email | Resend (HTTPS), SMTP fallback |
+| Deployment | Docker on Render |
 
 ---
 
-## Profile pool, onboarding and Chisel
+## Project structure
 
-People sign up and set up on the website; the extension picks the session up from there.
+```
+├── main.py                 # FastAPI app: auth, resumes, scoring, optimization, PDFs, admin
+├── profile_routes.py       # Profile pool, onboarding, GitHub connection, Chisel
+├── billing_routes.py       # Razorpay subscriptions and webhooks
+├── models/
+│   ├── workflow.py         # The LangGraph optimization workflow
+│   ├── chains.py           # LLM chains: parsing, scoring, drafting, explaining
+│   ├── profile_chains.py   # Chisel and achievement chains
+│   ├── llm_factory.py      # One interface over 5 LLM providers
+│   └── database_models.py  # SQLAlchemy models
+├── config/
+│   ├── prompts.py          # Prompt templates
+│   ├── figure_check.py     # Deterministic invented-number detection
+│   ├── latex_generator.py  # Jinja2 rendering and Tectonic compilation
+│   ├── coordination.py     # Shared rate limits and locks in Postgres
+│   └── ...                 # Auth, email, GitHub client, rate limiting
+├── templates/latex/        # Resume templates
+├── migrations/             # Alembic migrations
+├── tests/                  # Unit and API tests (no database needed)
+└── Dockerfile
+```
 
-- **Onboarding** (`profile_routes.py`): resume, then projects, then achievements. `users.onboarding_step` only moves forward, so leaving and returning lands on the furthest step reached. `setup_required` (in `/auth/me` and every auth response) is what locks the extension; accounts that existed before onboarding are grandfathered and never locked.
-- **Profile pool**: `profile_projects` and `profile_achievements`. `build_profile_addons()` turns the approved items into the optimizer's ADDONS block. The optimizer uses an item only when it fits the job, and may use none.
-- **Chisel** (`POST /chisel/projects`): reads a GitHub repository the user contributed to (`config/github_client.py` picks the README, file tree, manifests and key source files) and writes three bullets (`models/profile_chains.py`). It never invents numbers. Limits per plan (`CHISEL_LIMITS`): free saves 1 Chisel project and gets 1 add per period; Pro saves 5 and gets 5 adds. A period starts with the first add and lasts 30 days (`users.chisel_period_start`, `chisel_period_adds`). Any project can be removed at any time; that frees its slot but does not give the add back. Three AI edits per Chisel project (`/revise`); edits the user types are unlimited. A failed generation or edit is not counted.
-- **Hand-added projects** (`POST /profile/projects`): written by the user, no AI edits. Free: one at a time (replace it whenever). Pro: no visible limit, with a quiet safety cap of 20 (`MANUAL_PROJECT_SAFETY_CAP`).
-- **GitHub connection**: `/auth/github/start` returns the authorize URL with a signed, 10-minute state; `/auth/github/callback` links the account and redirects to `DASHBOARD_URL/?github=<result>`. Public repositories by default; `?private=true` asks for the `repo` scope. The token is stored encrypted (Fernet, key derived from `JWT_SECRET_KEY`), and a GitHub account can back only one Sculpt account. Ownership rule: the user must appear in the repository's contributors, or own it and it is not a fork.
-- **Polish** (`POST /profile/refine`): tidies an achievement's wording without adding facts; nothing is saved until the user accepts.
+---
 
-## Setup and tests
+## API overview
+
+| Area | Endpoints |
+|---|---|
+| Auth | `POST /auth/signup` · `POST /auth/login` · `POST /auth/google` · `GET /auth/me` · `POST /auth/refresh` · `GET /auth/verify-email` · `POST /auth/forgot-password` · `DELETE /auth/me` |
+| Resume and jobs | `POST /upload-resume` · `GET /my-resume` · `POST /parse-jd` · `POST /calculate-ats-detailed` |
+| Optimization | `POST /optimize-resume` · `POST /explain-changes` · `GET /my-optimizations` · `GET /my-optimizations/{id}/pdf` · `POST /generate-pdf` |
+| Profile and Chisel | `GET /profile` · `POST /profile/projects` · `POST /profile/achievements` · `POST /profile/refine` · `GET /github/repos` · `POST /chisel/projects` · `POST /chisel/projects/{id}/revise` |
+| Billing | `GET /billing/plan` · `POST /billing/subscribe` · `POST /billing/verify` · `POST /billing/cancel` · `POST /billing/webhook` |
+| Admin | `GET /admin/users` · `PATCH /admin/users/{id}/plan` · `PATCH /admin/users/{id}/byok` |
+
+Interactive docs are served at `/docs` when the API is running.
+
+---
+
+## Getting started
+
+**Requirements:** Python 3.12, a PostgreSQL database, and an API key for at least one LLM provider. For PDFs, put the [Tectonic](https://tectonic-typesetting.github.io/) binary in `bin/`. Without it, PDFs fall back to ReportLab.
 
 ```bash
-cp .env.example .env   # DATABASE_URL, JWT_SECRET_KEY, OPENAI_API_KEY or GROQ_API_KEY, MAIL_*, APP_BASE_URL
+git clone https://github.com/uditbhatia26/sculpt.git
+cd sculpt
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-uvicorn main:app --reload
+
+cp .env.example .env        # then fill in the values below
+python init_db.py           # apply database migrations
+uvicorn main:app --reload   # http://localhost:8000/docs
 ```
 
-Optional env vars: `OPTIMIZE_MAX_RETRIES` (0-4, default 2; each retry costs one draft + one ATS LLM call), `ADMIN_CLEANUP_TOKEN` (sent as an `X-Cleanup-Token` header to `DELETE /admin/cleanup`), `CORS_ORIGINS` (comma-separated dashboard origins; localhost and `chrome-extension://` are always allowed), `DEBUG_DUMP=true`, `DASHBOARD_URL` (the website's address, default `http://localhost:5173`), `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` (GitHub OAuth app, needed for Chisel). `GOOGLE_CLIENT_IDS` (comma-separated OAuth client IDs allowed to sign in with Google: the extension's client and the dashboard's web client; defaults to the extension's). `COORDINATION_STORE` (`database`, the default, keeps rate limits and one-at-a-time guards in Postgres so all workers share them; `memory` keeps them per process, for tests), `TECTONIC_MAX_CONCURRENCY` (default 2) and `TECTONIC_QUEUE_SECONDS` (default 30).
+### Configuration
 
-```bash
-COORDINATION_STORE=memory python -m pytest tests test_pillar1_byok.py   # DB-free (hardening, endpoints, profile and Chisel)
-python test_workflow.py                                     # needs Tectonic in bin/
-python test_latex_compilation.py                            # needs Tectonic in bin/
+The essentials, all documented in [`.env.example`](.env.example):
 
-python init_db.py           # apply migrations (alembic upgrade head)
-python init_db.py --status  # show the database revision
-alembic revision --autogenerate -m "describe the change"   # new migration; review it before running
-```
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | PostgreSQL connection string |
+| `JWT_SECRET_KEY` | Signs session tokens (also derives the key that encrypts GitHub tokens) |
+| `OPENAI_API_KEY` or `GROQ_API_KEY` | The server's default LLM |
+| `APP_BASE_URL`, `DASHBOARD_URL` | The API's and the website's public addresses |
+| `RESEND_API_KEY`, `MAIL_FROM` | Verification and password-reset emails |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | GitHub OAuth, needed for Chisel |
+| `RAZORPAY_*` | Payments (leave empty to keep billing switched off) |
 
 ### Docker
 
 ```bash
-docker build -t sculpt-api backend
-docker run --env-file backend/.env -p 8000:8000 sculpt-api
+docker build -t sculpt-api .
+docker run --env-file .env -p 8000:8000 sculpt-api
 ```
 
-The image installs Tectonic for Linux (the bundled `bin/tectonic.exe` is Windows-only). It has not been built in CI yet.
+The image installs a pinned, checksum-verified Tectonic, pre-compiles the templates, runs as a non-root user, and applies pending migrations on start.
 
-`requirements.txt` lists direct dependencies only; `requirements-lock.txt` is the old full freeze.
+---
+
+## Tests
+
+The test suite runs without a database or an LLM: both are mocked, and rate limits and locks stay in memory.
+
+```bash
+DATABASE_URL=postgresql://user:pass@localhost/test JWT_SECRET_KEY=test COORDINATION_STORE=memory \
+  python -m pytest tests -q
+```
+
+The tests cover the API endpoints, the workflow's guardrails and routing, the invented-number check, Chisel and quota counters, billing webhooks, rate limiting and email. They run on every push through GitHub Actions.
+
+---
+
+## License
+
+[Apache 2.0](LICENSE)

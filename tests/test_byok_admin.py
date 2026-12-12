@@ -1,6 +1,6 @@
 """
-test_pillar1_byok.py
-====================
+test_byok_admin.py
+==================
 Automated test suite for Pillar 1 — Entitlement-Gated BYOK & Hybrid Model (Admin Management):
 1. Schema & DB Columns (User model attributes, AuthResponse & UserProfile serialization, optional ai_config)
 2. LLM Resolution (Standard user server fallback, BYOK user custom key, Non-entitled rejection)
@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 os.environ.setdefault("COORDINATION_STORE", "memory")
 
 # Ensure backend root is on path
-backend_dir = os.path.dirname(os.path.abspath(__file__))
+backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if backend_dir not in sys.path:
     sys.path.insert(0, backend_dir)
 
